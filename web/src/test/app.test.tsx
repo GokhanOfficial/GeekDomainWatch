@@ -1,0 +1,228 @@
+import { screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { browser } from "@/lib/auth-redirect";
+import { mockApi, renderApp } from "./helpers";
+
+const LOGIN = "https://auth.example.com/login?return_to=https%3A%2F%2Fwatch.example.com";
+let go: ReturnType<typeof vi.spyOn>;
+
+beforeEach(() => {
+  go = vi.spyOn(browser, "go").mockImplementation(() => {});
+});
+afterEach(() => vi.unstubAllGlobals());
+
+describe("session gate", () => {
+  it("redirects a signed-out visitor once, then waits for a click", async () => {
+    mockApi({}, () => ({ status: 401, body: { error: "unauthorized", login_url: LOGIN } }));
+    const first = renderApp();
+    await waitFor(() => expect(go).toHaveBeenCalledWith(LOGIN));
+    first.unmount();
+
+    // The portal sent the browser straight back without a session.
+    go.mockClear();
+    renderApp();
+    const button = await screen.findByRole("button", { name: "Giriş yap" });
+    await new Promise((resolve) => setTimeout(resolve, 700));
+    expect(go).not.toHaveBeenCalled();
+    await userEvent.click(button);
+    expect(go).toHaveBeenCalledWith(LOGIN);
+  });
+
+  it("asks for the second factor with aal=aal2", async () => {
+    mockApi({}, () => ({ status: 403, body: { error: "aal2_required", login_url: LOGIN } }));
+    renderApp();
+    await screen.findByText("İki adımlı doğrulama gerekiyor");
+    await waitFor(() => expect(go).toHaveBeenCalledWith(`${LOGIN}&aal=aal2`));
+  });
+
+  it("explains a suspended account and does not redirect", async () => {
+    mockApi({}, () => ({ status: 403, body: { error: "account_disabled" } }));
+    renderApp();
+    await screen.findByText("Hesabınız askıya alındı");
+    expect(go).not.toHaveBeenCalled();
+  });
+
+  it("recovers from an auth outage with the retry button", async () => {
+    let down = true;
+    mockApi({}, () => (down ? { status: 503, body: { error: "auth_unavailable" } } : undefined));
+    renderApp();
+    await screen.findByText("Oturum servisine ulaşılamıyor");
+    down = false;
+    await userEvent.click(screen.getByRole("button", { name: "Tekrar dene" }));
+    await screen.findByRole("heading", { name: "Altyapı Sağlık Skoru" });
+  });
+
+  it("replaces the page when the session ends during use", async () => {
+    let expired = false;
+    mockApi({}, () => (expired ? { status: 401, body: { error: "unauthorized", login_url: LOGIN } } : undefined));
+    renderApp();
+    await screen.findAllByRole("link", { name: "example.org" });
+    expired = true;
+    await userEvent.click(screen.getAllByRole("button", { name: /Şimdi Kontrol Et/ })[0]!);
+    await screen.findByText("Oturum açmanız gerekiyor");
+    expect(screen.queryByText("shop.example")).not.toBeInTheDocument();
+  });
+});
+
+describe("dashboard", () => {
+  it("hides admin navigation from regular users", async () => {
+    mockApi({ admin: false });
+    window.history.replaceState(null, "", "/admin");
+    renderApp();
+    await screen.findByText("Bu sayfaya erişiminiz yok");
+    expect(screen.queryByRole("link", { name: "Yönetim" })).not.toBeInTheDocument();
+  });
+
+  it("switches language, remembers it and stores it on the profile", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: /English/ }));
+    await screen.findByRole("heading", { name: "Infrastructure Health Score" });
+    expect(localStorage.getItem("gdw.locale")).toBe("en");
+    expect(document.documentElement.lang).toBe("en");
+    await waitFor(() =>
+      expect(calls.find((call) => call.path === "/me/preferences")).toMatchObject({
+        method: "PATCH",
+        csrf: "demo-csrf-token",
+        body: { locale: "en", timezone: "UTC" },
+      }),
+    );
+  });
+
+  it("opens a domain from the timeline with the keyboard and removes its last target", async () => {
+    const { backend } = mockApi();
+    backend.domains()[0]!.ssl_targets.splice(1);
+    renderApp();
+    const mark = await screen.findByRole("button", { name: /^example\.org, Domain · 2 gün/ });
+    mark.focus();
+    await userEvent.keyboard("{Enter}");
+    const sheet = await screen.findByRole("dialog", { name: "example.org" });
+    expect(window.location.pathname).toMatch(/^\/domains\/\d+$/);
+    await userEvent.click(await within(sheet).findByRole("button", { name: /example\.org:443 hedefini kaldır/ }));
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Kaldır" }));
+    await screen.findByText(/Bu domain için SSL izlenmiyor/);
+    expect(backend.domains()[0]!.ssl_targets).toEqual([]);
+  });
+
+  it("adds domains in bulk and shows a result per line", async () => {
+    const { calls } = mockApi({ empty: true });
+    renderApp();
+    await screen.findByText("Henüz domain eklemediniz");
+    await userEvent.click(screen.getAllByRole("button", { name: "Domain Ekle" })[0]!);
+    const dialog = await screen.findByRole("dialog");
+    await userEvent.click(within(dialog).getByRole("radio", { name: "Toplu" }));
+    await userEvent.click(within(dialog).getByRole("textbox", { name: /Domain listesi/ }));
+    await userEvent.paste("one.example\nwww.one.example\nbad_name");
+    await userEvent.click(within(dialog).getByRole("button", { name: "İzlemeyi Başlat" }));
+    await within(dialog).findByText("1 eklendi, 1 atlandı, 1 hatalı");
+    expect(calls.find((call) => call.path === "/domains/bulk")?.body).toEqual({
+      inputs: ["one.example", "www.one.example", "bad_name"],
+      monitor_ssl: true,
+      ssl_port: 443,
+    });
+  });
+
+  it("sends null to go back to the inherited alert days", async () => {
+    const { calls, backend } = mockApi();
+    const domain = backend.domains()[1]!;
+    window.history.replaceState(null, "", `/domains/${domain.id}`);
+    renderApp();
+    await userEvent.click(await screen.findByRole("tab", { name: "Uyarı Günleri" }));
+    await userEvent.click(await screen.findByRole("switch", { name: "Domain için profil varsayılanını kullan" }));
+    await userEvent.click(screen.getByRole("button", { name: "Kaydet" }));
+    await waitFor(() => expect(domain.custom_domain_days).toBeNull());
+    expect(calls.find((call) => call.method === "PATCH")?.body).toEqual({ custom_domain_days: null });
+  });
+});
+
+describe("notifications", () => {
+  beforeEach(() => window.history.replaceState(null, "", "/notifications"));
+
+  it("pairs Telegram with a local QR code and switches alerts on", async () => {
+    const { calls, backend } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: "Telegram Bağla" }));
+    expect((await screen.findByRole("img", { name: "Telegram bağlantısının QR kodu" })).tagName).toBe("svg");
+    expect(screen.getByRole("link", { name: "Telegram'da aç" })).toHaveAttribute("href", expect.stringMatching(/^https:\/\/t\.me\//));
+    Object.assign(backend.settings, { telegram_linked: true, telegram_linked_at: 5, telegram_username: "demo_operator" });
+    await screen.findByText("@demo_operator", {}, { timeout: 5000 });
+    await waitFor(() => expect(calls.some((call) => (call.body as { telegram_enabled?: boolean })?.telegram_enabled)).toBe(true));
+  }, 10_000);
+
+  it("verifies a custom address with a pasted code", async () => {
+    const { backend } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("radio", { name: "Özel Adres" }));
+    await userEvent.type(screen.getByRole("textbox", { name: "E-posta adresi" }), "alerts@example.net");
+    await userEvent.click(screen.getByRole("button", { name: "Kod Gönder" }));
+    const first = await screen.findByRole("textbox", { name: "Kodun 1. hanesi" });
+    await userEvent.click(first);
+    await userEvent.paste("111111");
+    await screen.findByText("Kod hatalı veya süresi dolmuş.");
+    await userEvent.click(first);
+    await userEvent.keyboard("482910");
+    await screen.findByText("alerts@example.net");
+    expect(backend.settings.email_mode).toBe("custom");
+  });
+
+  it("needs two confirmations and the word DELETE to erase data", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: "Verilerimi sil" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Devam et" }));
+    const confirm = screen.getByRole("button", { name: "Kalıcı olarak sil" });
+    await userEvent.type(screen.getByRole("textbox", { name: /DELETE/ }), "delete");
+    expect(confirm).toBeDisabled();
+    await userEvent.clear(screen.getByRole("textbox", { name: /DELETE/ }));
+    await userEvent.type(screen.getByRole("textbox", { name: /DELETE/ }), "DELETE");
+    await userEvent.click(confirm);
+    await screen.findByText("Henüz domain eklemediniz");
+    expect(calls.find((call) => call.path === "/me/data")?.body).toEqual({ confirm: "DELETE" });
+  });
+});
+
+describe("admin", () => {
+  beforeEach(() => window.history.replaceState(null, "", "/admin"));
+
+  it("shows only the masked token and keeps it when saving", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    await screen.findByText("123456:***abcd");
+    expect(screen.getByLabelText("Yeni token")).toHaveValue("");
+    await userEvent.click(screen.getByRole("switch", { name: "Bot etkin" }));
+    await userEvent.click(screen.getByRole("button", { name: "Kaydet" }));
+    await waitFor(() =>
+      expect(calls.find((call) => call.method === "PUT")?.body).toEqual({ enabled: false }),
+    );
+  });
+
+  it("omits an untouched SMTP password and follows the TLS mode's port", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("tab", { name: "E-posta (SMTP)" }));
+    await userEvent.selectOptions(await screen.findByLabelText("Şifreleme"), "starttls");
+    expect(screen.getByLabelText("Port")).toHaveValue("587");
+    await userEvent.click(screen.getByRole("button", { name: "Kaydet" }));
+    await waitFor(() => expect(calls.some((call) => call.method === "PUT")).toBe(true));
+    const body = calls.find((call) => call.method === "PUT")!.body;
+    expect(body).toMatchObject({ port: 587, tls_mode: "starttls" });
+    expect(body).not.toHaveProperty("password");
+  });
+
+  it("locks the admin's own switch and confirms before suspending others", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("tab", { name: "Kullanıcılar & Kotalar" }));
+    expect(await screen.findByRole("switch", { name: "ops@example.com erişimi" })).toBeDisabled();
+    await userEvent.click(screen.getByRole("switch", { name: "sec@example.org erişimi" }));
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+    await userEvent.click(within(await screen.findByRole("alertdialog")).getByRole("button", { name: "Askıya al" }));
+    await waitFor(() =>
+      expect(calls.find((call) => call.method === "PATCH")).toMatchObject({
+        path: "/admin/users/demo-user-2",
+        body: { disabled: true },
+      }),
+    );
+  });
+});

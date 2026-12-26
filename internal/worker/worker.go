@@ -1,0 +1,301 @@
+package worker
+
+import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"math/rand/v2"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/GokhanOfficial/GeekDomainWatch/internal/checker"
+	"github.com/GokhanOfficial/GeekDomainWatch/internal/db"
+	"github.com/GokhanOfficial/GeekDomainWatch/internal/notify"
+)
+
+type Scanner interface {
+	Domain(context.Context, string) checker.Result
+	SSL(context.Context, string, int) checker.Result
+}
+
+type sslMemo struct {
+	res   checker.Result
+	until time.Time
+}
+
+type Worker struct {
+	s        *db.Store
+	scanner  Scanner
+	n        int
+	send     notify.Sender
+	wake     chan struct{}
+	mu       sync.Mutex
+	busy     map[string]bool
+	sslCache map[string]sslMemo
+}
+
+func New(s *db.Store, c Scanner, n int, send notify.Sender) *Worker {
+	return &Worker{s: s, scanner: c, n: n, send: send, wake: make(chan struct{}, n), busy: map[string]bool{}, sslCache: map[string]sslMemo{}}
+}
+
+func (w *Worker) signal() {
+	for range w.n {
+		select {
+		case w.wake <- struct{}{}:
+		default:
+			return
+		}
+	}
+}
+
+// Wake tells idle checkers that new due rows were committed.
+func (w *Worker) Wake() { w.signal() }
+
+// A zero due time marks durable manual work. Only wake workers after commit.
+func (w *Worker) Queue(uid string, d, target int64) error {
+	e := w.s.Tx(func(tx *sql.Tx) error {
+		if target == 0 {
+			row, e := db.One(tx, "SELECT last_checked_at,next_check_at,last_error,unixepoch() now FROM domains WHERE id=? AND user_id=?", d, uid)
+			if e != nil {
+				return e
+			}
+			if e := cooldown(row); e != nil {
+				return e
+			}
+			if _, e := tx.Exec("UPDATE domains SET next_check_at=0 WHERE id=? AND user_id=?", d, uid); e != nil {
+				return e
+			}
+		}
+		if target != 0 {
+			row, e := db.One(tx, `SELECT t.last_checked_at,t.next_check_at,unixepoch() now FROM ssl_targets t JOIN domains d ON t.domain_id=d.id WHERE d.user_id=? AND d.id=? AND t.id=?`, uid, d, target)
+			if e != nil {
+				return e
+			}
+			if e := cooldown(row); e != nil {
+				return e
+			}
+		}
+		_, e := tx.Exec("UPDATE ssl_targets SET next_check_at=0 WHERE domain_id=? AND (?=0 OR id=?) AND domain_id IN (SELECT id FROM domains WHERE user_id=?)", d, target, target, uid)
+		return e
+	})
+	if e == nil {
+		w.signal()
+	}
+	return e
+}
+
+func (w *Worker) Run(ctx context.Context) {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	for range w.n {
+		wg.Add(1)
+		go func() { defer wg.Done(); w.runChecks(ctx) }()
+	}
+	if w.send != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			tick := time.NewTicker(time.Minute)
+			defer tick.Stop()
+			for ctx.Err() == nil {
+				now := time.Now().Unix()
+				e := notify.Plan(w.s, now)
+				if e == nil {
+					e = notify.Dispatch(ctx, w.s, now, w.send)
+				}
+				if e != nil && ctx.Err() == nil {
+					slog.Error("notification cycle failed")
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-tick.C:
+				}
+			}
+		}()
+	}
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+	var pruneAt time.Time
+	for {
+		now := time.Now()
+		if now.After(pruneAt) {
+			if w.s.Prune() != nil {
+				slog.Error("pruning failed")
+			}
+			pruneAt = now.Add(24 * time.Hour)
+		}
+		if w.s.SetMeta("worker_heartbeat", strconv.FormatInt(now.Unix(), 10)) != nil {
+			slog.Error("heartbeat failed")
+		}
+		w.signal()
+		select {
+		case <-ctx.Done():
+			return
+		case <-heartbeat.C:
+		}
+	}
+}
+
+func (w *Worker) claim() (db.Row, string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	jobs, e := db.Rows(w.s, `SELECT d.id domain_id,NULL target_id,d.name host,0 port,d.next_check_at due FROM domains d JOIN users u ON d.user_id=u.kratos_id WHERE d.next_check_at<=unixepoch() AND u.disabled_at IS NULL
+ UNION ALL SELECT d.id,t.id,t.host,t.port,t.next_check_at FROM ssl_targets t JOIN domains d ON t.domain_id=d.id JOIN users u ON d.user_id=u.kratos_id WHERE t.next_check_at<=unixepoch() AND u.disabled_at IS NULL ORDER BY due LIMIT ?`, max(32, w.n*8))
+	if e != nil {
+		slog.Error("reading due checks failed")
+		return nil, ""
+	}
+	for _, v := range jobs {
+		key := notify.Subject(v.Int("domain_id"), v.Int("target_id"))
+		if v["target_id"] == nil {
+			key = "registration:" + v.String("host")
+		}
+		if !w.busy[key] {
+			w.busy[key] = true
+			return v, key
+		}
+	}
+	return nil, ""
+}
+
+func (w *Worker) runChecks(ctx context.Context) {
+	for ctx.Err() == nil {
+		v, key := w.claim()
+		if v == nil {
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.wake:
+				continue
+			}
+		}
+		start := time.Now()
+		var result checker.Result
+		var e error
+		if v["target_id"] == nil {
+			result, e = w.registration(ctx, v)
+		} else {
+			result = w.checkSSL(ctx, v.String("host"), int(v.Int("port")), v.Int("due") == 0)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if e == nil {
+			e = w.save(v, notify.Subject(v.Int("domain_id"), v.Int("target_id")), result, time.Since(start))
+		}
+		w.mu.Lock()
+		delete(w.busy, key)
+		w.mu.Unlock()
+		if e != nil {
+			slog.Error("storing result failed")
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Second):
+			}
+		}
+	}
+}
+
+func (w *Worker) checkSSL(ctx context.Context, host string, port int, manual bool) checker.Result {
+	key := host + ":" + strconv.Itoa(port)
+	now := time.Now()
+	if !manual {
+		w.mu.Lock()
+		if m, ok := w.sslCache[key]; ok && now.Before(m.until) {
+			w.mu.Unlock()
+			return m.res
+		}
+		w.mu.Unlock()
+	}
+	res := w.scanner.SSL(ctx, host, port)
+	if ctx.Err() != nil || res.Code != "" {
+		return res
+	}
+	w.mu.Lock()
+	if len(w.sslCache) >= 4096 {
+		for k, v := range w.sslCache {
+			if !now.Before(v.until) {
+				delete(w.sslCache, k)
+			}
+		}
+		if len(w.sslCache) >= 4096 {
+			clear(w.sslCache)
+		}
+	}
+	w.sslCache[key] = sslMemo{res: res, until: now.Add(60 * time.Second)}
+	w.mu.Unlock()
+	return res
+}
+
+func delay(s db.Settings, code string, fail int64) int64 {
+	switch code {
+	case "":
+		return int64(s.Int("check_interval_hours"))*3600 + rand.Int64N(3601)
+	case "rate_limited":
+		return 43200
+	case "not_found", "no_expiry":
+		return 86400
+	}
+	switch fail {
+	case 1:
+		return 3600
+	case 2:
+		return int64(min(24, max(1, s.Int("fail_retry_hours")))) * 3600
+	}
+	return 86400
+}
+
+func (w *Worker) save(v db.Row, key string, r checker.Result, duration time.Duration) error {
+	return w.s.Tx(func(tx *sql.Tx) error {
+		settings, e := db.SettingsOf(tx)
+		if e != nil {
+			return e
+		}
+		kind, table, id := "domain", "domains", v["domain_id"]
+		if v["target_id"] != nil {
+			kind, table, id = "ssl", "ssl_targets", v["target_id"]
+		}
+		old, e := db.One(tx, "SELECT expires_at,fail_count FROM "+table+" WHERE id=?", id)
+		if e == sql.ErrNoRows {
+			return nil
+		}
+		if e != nil {
+			return e
+		}
+		now := time.Now().Unix()
+		status := "error"
+		fail := old.Int("fail_count") + 1
+		var expiry any
+		if r.Code == "" {
+			status = "ok"
+			fail = 0
+			expiry = r.Expiry
+			if notify.Day(r.Expiry) != notify.Day(old.Int("expires_at")) {
+				if _, e = tx.Exec("DELETE FROM notifications WHERE subject_key=? AND status='pending'", key); e != nil {
+					return e
+				}
+			}
+			if kind == "domain" {
+				_, e = tx.Exec("UPDATE domains SET expires_at=?,registrar=?,expiry_source=? WHERE id=?", expiry, r.Registrar, r.Source, id)
+			} else {
+				_, e = tx.Exec("UPDATE ssl_targets SET expires_at=?,issuer=?,cert_covers_host=?,chain_trusted=? WHERE id=?", expiry, r.Issuer, r.Covers, r.Trusted, id)
+			}
+			if e != nil {
+				return e
+			}
+		}
+		next := now + delay(settings, r.Code, fail)
+		if v["cached_at"] != nil {
+			now = v.Int("cached_at")
+			next = v.Int("cached_until")
+		}
+		if _, e = tx.Exec("UPDATE "+table+" SET fail_count=?,last_checked_at=?,next_check_at=?,last_error=? WHERE id=?", fail, now, next, r.Code, id); e != nil {
+			return e
+		}
+		_, e = tx.Exec(`INSERT INTO check_logs(domain_id,target_id,kind,status,source,expires_at,error_code,duration_ms,checked_at) VALUES(?,?,?,?,?,?,?,?,?)`, v["domain_id"], v["target_id"], kind, status, r.Source, expiry, r.Code, duration.Milliseconds(), now)
+		return e
+	})
+}
