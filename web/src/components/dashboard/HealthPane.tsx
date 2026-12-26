@@ -59,10 +59,20 @@ export function HealthPane({ health, channels }: Props) {
   const { format } = useMe();
   if (!health) {
     return (
-      <div className="space-y-5 p-5">
+      <div className="flex h-full flex-col px-5 pt-4.5 pb-4">
         <Skeleton className="h-5 w-44" />
-        <Skeleton className="mx-auto size-40 rounded-full" />
-        <Skeleton className="h-16" />
+        <div className="flex flex-1 items-center gap-5 py-4 lg:flex-col lg:justify-center lg:gap-3">
+          <Skeleton className="size-32 shrink-0 rounded-full lg:size-40" />
+          <div className="space-y-1.5">
+            <Skeleton className="h-4 w-36 lg:mx-auto" />
+            <Skeleton className="h-3 w-44 lg:mx-auto" />
+          </div>
+        </div>
+        <div className="space-y-2 border-t pt-3">
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-full" />
+          <Skeleton className="h-4 w-full" />
+        </div>
       </div>
     );
   }

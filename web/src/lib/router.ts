@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useTransition } from "react";
 
 export type Route =
   | { page: "dashboard"; domainId: number | null }
@@ -14,21 +14,35 @@ export function parseRoute(path: string): Route {
 
 const listeners = new Set<() => void>();
 
-function subscribe(listener: () => void) {
-  listeners.add(listener);
-  window.addEventListener("popstate", listener);
-  return () => {
-    listeners.delete(listener);
-    window.removeEventListener("popstate", listener);
-  };
-}
-
 export function navigate(path: string, options: { replace?: boolean } = {}) {
   if (path === window.location.pathname) return;
   window.history[options.replace ? "replaceState" : "pushState"](null, "", path);
   listeners.forEach((listener) => listener());
 }
 
+/** Keeps the current page visible while a lazy target route chunk resolves. */
+export function useRouteState(): { route: Route; pending: boolean } {
+  const [path, setPath] = useState(() => window.location.pathname);
+  const [pending, startTransition] = useTransition();
+
+  useEffect(() => {
+    const update = () => {
+      const next = window.location.pathname;
+      startTransition(() => setPath((prev) => (prev === next ? prev : next)));
+    };
+    listeners.add(update);
+    window.addEventListener("popstate", update);
+    update();
+    return () => {
+      listeners.delete(update);
+      window.removeEventListener("popstate", update);
+    };
+  }, []);
+
+  const route = useMemo(() => parseRoute(path), [path]);
+  return { route, pending };
+}
+
 export function useRoute(): Route {
-  return parseRoute(useSyncExternalStore(subscribe, () => window.location.pathname));
+  return useRouteState().route;
 }

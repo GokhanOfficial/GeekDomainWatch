@@ -80,13 +80,16 @@ func read(r io.Reader, limit int64) ([]byte, error) {
 }
 
 func (c *Checker) Domain(ctx context.Context, d string) Result {
+	if isNoExpiryPrivateZone(d) {
+		return Result{Source: "whois", Code: "no_expiry"}
+	}
 	r := c.rdap(ctx, d)
 	if r.Expiry != 0 {
 		return r
 	}
 	w := c.whois(ctx, d)
 	w.Source = "whois"
-	if w.Code != "" && r.Code == "rate_limited" && w.Code == "network" {
+	if w.Code != "" && r.Code == "rate_limited" && (w.Code == "network" || w.Code == "timeout" || w.Code == "parse") {
 		return r
 	}
 	return w
@@ -98,6 +101,8 @@ func (c *Checker) rdap(ctx context.Context, d string) Result {
 	if e != nil {
 		return r
 	}
+	req.Header.Set("Accept", "application/rdap+json, application/json")
+	req.Header.Set("User-Agent", "GeekDomainWatch/1.0")
 	resp, e := c.client.Do(req)
 	if e != nil {
 		r.Code = classify(e, "network")

@@ -1,11 +1,11 @@
 import { ExternalLink as ExternalIcon, LoaderCircle, Send, Unlink } from "lucide-react";
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { CopyButton } from "@/components/CopyButton";
 import { ExternalLink } from "@/components/ExternalLink";
 import { Button } from "@/components/ui/button";
 import { Card, CardHeader } from "@/components/ui/card";
 import { ConfirmDialog } from "@/components/ui/dialog";
-import { Notice } from "@/components/ui/feedback";
+import { Notice, Skeleton } from "@/components/ui/feedback";
 import { Switch } from "@/components/ui/switch";
 import { toast } from "@/components/ui/toast";
 import { keys, useAction, useNotificationSettings } from "@/hooks/use-api";
@@ -14,9 +14,14 @@ import { useCountdown } from "@/hooks/use-now";
 import { useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import { api } from "@/lib/api";
+import { loadQrCode } from "@/lib/prefetch";
 import { isTelegramLinked } from "@/lib/telegram-link";
 import type { NotificationSettings, TelegramLink } from "@/types/api";
-import { QrCode } from "./QrCode";
+
+const QrCode = lazy(loadQrCode);
+const warmQr = () => {
+  void loadQrCode();
+};
 
 const POLL_MS = 3000;
 
@@ -40,7 +45,9 @@ function PairingPanel({ link, onRenew, renewing }: { link: TelegramLink; onRenew
   }
   return (
     <div className="flex gap-4 max-sm:flex-col sm:gap-5">
-      <QrCode text={link.deep_link} label={t.telegram.qr} />
+      <Suspense fallback={<Skeleton className="size-40 shrink-0 rounded-lg" />}>
+        <QrCode text={link.deep_link} label={t.telegram.qr} />
+      </Suspense>
       <div className="flex min-w-0 flex-1 flex-col items-start gap-3">
         <p className="text-sm text-foreground-2">{t.telegram.step}</p>
         <Button asChild>
@@ -179,7 +186,17 @@ export function TelegramCard({ settings }: { settings: NotificationSettings }) {
             title={t.telegram.blockedTitle}
             action={
               configured && (
-                <Button variant="outline" size="sm" busy={create.isPending} onClick={() => create.mutate()}>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  busy={create.isPending}
+                  onMouseEnter={warmQr}
+                  onFocus={warmQr}
+                  onClick={() => {
+                    warmQr();
+                    create.mutate();
+                  }}
+                >
                   {t.telegram.reconnect}
                 </Button>
               )
@@ -196,7 +213,15 @@ export function TelegramCard({ settings }: { settings: NotificationSettings }) {
           configured && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <p className="min-w-48 flex-1 text-sm text-muted-foreground">{t.telegram.connectBody}</p>
-              <Button busy={create.isPending} onClick={() => create.mutate()}>
+              <Button
+                busy={create.isPending}
+                onMouseEnter={warmQr}
+                onFocus={warmQr}
+                onClick={() => {
+                  warmQr();
+                  create.mutate();
+                }}
+              >
                 {!create.isPending && <Send />}
                 {t.telegram.connect}
               </Button>

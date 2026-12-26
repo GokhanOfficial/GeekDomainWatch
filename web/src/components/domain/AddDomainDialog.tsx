@@ -229,3 +229,5 @@ export function AddDomainDialog({ open, onOpenChange }: { open: boolean; onOpenC
     </Dialog>
   );
 }
+
+export default AddDomainDialog;

@@ -3,9 +3,10 @@ import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach } from "vitest";
 import { onAuthError, resetApiSession } from "@/lib/api";
 
-// jsdom has no layout; Radix calls these on real elements.
+// jsdom has no layout; Radix and route transitions call these on real browsers.
 Element.prototype.scrollIntoView ??= () => {};
 Element.prototype.hasPointerCapture ??= () => false;
+window.scrollTo = () => {};
 globalThis.ResizeObserver ??= class {
   observe() {}
   unobserve() {}

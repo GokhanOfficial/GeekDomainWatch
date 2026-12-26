@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState, type ComponentProps, type KeyboardEvent } from "react";
 import { Link } from "@/components/Link";
 import { Badge, Dot } from "@/components/ui/badge";
@@ -5,6 +6,7 @@ import { Skeleton } from "@/components/ui/feedback";
 import { Menu, MenuContent, MenuItem, MenuTrigger } from "@/components/ui/menu";
 import { Segmented } from "@/components/ui/segmented";
 import { Tooltip } from "@/components/ui/tooltip";
+import { prefetchDomainDetail } from "@/hooks/use-api";
 import { useWidth } from "@/hooks/use-width";
 import { useI18n } from "@/i18n";
 import { isUrgent, type Severity } from "@/lib/domain-status";
@@ -86,10 +88,12 @@ function useDescribe() {
 
 function Mark({ mark }: { mark: RadarMark }) {
   const { t } = useI18n();
+  const client = useQueryClient();
   const describe = useDescribe();
   const [item] = mark.items;
   if (!item) return null;
   if (mark.items.length === 1) {
+    const warm = () => prefetchDomainDetail(client, item.domainId);
     return (
       <Tooltip
         content={
@@ -99,7 +103,13 @@ function Mark({ mark }: { mark: RadarMark }) {
           </>
         }
       >
-        <MarkButton mark={mark} aria-label={`${item.label}, ${describe(item)}`} onActivate={() => openDomain(item.domainId)} />
+        <MarkButton
+          mark={mark}
+          aria-label={`${item.label}, ${describe(item)}`}
+          onMouseEnter={warm}
+          onFocus={warm}
+          onActivate={() => openDomain(item.domainId)}
+        />
       </Tooltip>
     );
   }
@@ -199,6 +209,7 @@ function Stage({ marks, narrow }: { marks: RadarMark[]; narrow: boolean }) {
 
 export function HorizonPane({ domains }: { domains: Domain[] | undefined }) {
   const { t } = useI18n();
+  const client = useQueryClient();
   const [filter, setFilter] = useState<RadarFilter>("all");
   const [ref, width] = useWidth(720);
   const items = useMemo(() => radarItems(domains ?? [], filter), [domains, filter]);
@@ -229,6 +240,8 @@ export function HorizonPane({ domains }: { domains: Domain[] | undefined }) {
           <p className="text-xl leading-7 font-semibold tracking-[-0.025em]">
             <Link
               href={`/domains/${nearest.domainId}`}
+              onMouseEnter={() => prefetchDomainDetail(client, nearest.domainId)}
+              onFocus={() => prefetchDomainDetail(client, nearest.domainId)}
               className="rounded-sm break-all underline decoration-border-strong decoration-1 underline-offset-4 outline-none hover:decoration-current focus-visible:ring-3 focus-visible:ring-ring"
             >
               {nearest.label.replace(/:443$/, "")}
@@ -242,7 +255,7 @@ export function HorizonPane({ domains }: { domains: Domain[] | undefined }) {
       )}
       <div ref={ref} className="mt-auto pt-3">
         {!domains ? (
-          <Skeleton className="mx-5 mb-5 h-56" />
+          <Skeleton className="mx-5 mb-4 h-62" />
         ) : items.length === 0 ? (
           <p className="grid h-62 place-items-center px-5 text-center text-sm text-muted-foreground">{t.radar.empty}</p>
         ) : (

@@ -22,7 +22,16 @@ export default defineConfig({
     // CSP allows data: only for images, so never inline any other asset.
     assetsInlineLimit: 0,
     rolldownOptions: {
-      output: { codeSplitting: { groups: [{ name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ }] } },
+      output: {
+        codeSplitting: {
+          groups: [
+            { name: "react", test: /node_modules[\\/](react|react-dom|scheduler)[\\/]/ },
+            { name: "query", test: /node_modules[\\/]@tanstack[\\/]/ },
+            { name: "radix", test: /node_modules[\\/](radix-ui|@radix-ui|@floating-ui)[\\/]/ },
+            { name: "qrcode", test: /node_modules[\\/]qrcode-generator[\\/]/ },
+          ],
+        },
+      },
     },
   },
   server: {

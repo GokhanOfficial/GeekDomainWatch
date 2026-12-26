@@ -1,4 +1,4 @@
-import { Trash2 } from "lucide-react";
+import { LoaderCircle, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { Badge, Dot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -42,7 +42,15 @@ function Facts({ domain }: { domain: Domain }) {
   );
 }
 
-function SheetBody({ domain, onClose }: { domain: DomainDetail; onClose: () => void }) {
+function SheetBody({
+  domain,
+  loadingHistory,
+  onClose,
+}: {
+  domain: DomainDetail;
+  loadingHistory: boolean;
+  onClose: () => void;
+}) {
   const { t } = useI18n();
   const { data: settings } = useNotificationSettings();
   const [confirming, setConfirming] = useState(false);
@@ -92,7 +100,10 @@ function SheetBody({ domain, onClose }: { domain: DomainDetail; onClose: () => v
             <Badge>{domain.ssl_targets.length}</Badge>
           </TabsTrigger>
           <TabsTrigger value="alerts">{t.detail.tabs.alerts}</TabsTrigger>
-          <TabsTrigger value="history">{t.detail.tabs.history}</TabsTrigger>
+          <TabsTrigger value="history">
+            {t.detail.tabs.history}
+            {loadingHistory && <LoaderCircle aria-hidden className="size-3 animate-spin text-muted-foreground" />}
+          </TabsTrigger>
         </TabsList>
         <div className="min-h-0 flex-1 overflow-y-auto">
           <TabsContent value="ssl">
@@ -107,7 +118,7 @@ function SheetBody({ domain, onClose }: { domain: DomainDetail; onClose: () => v
             />
           </TabsContent>
           <TabsContent value="history">
-            <HistoryTab domain={domain} />
+            <HistoryTab domain={domain} loading={loadingHistory} />
           </TabsContent>
         </div>
       </Tabs>
@@ -141,9 +152,9 @@ function ExpiryBadge({ domain }: { domain: Domain }) {
 function SheetForDomain({ id, open, onClose }: { id: number; open: boolean; onClose: () => void }) {
   const { t } = useI18n();
   const { data: list } = useDomains();
-  const { data: detail, error, refetch } = useDomainDetail(id, open);
+  const { data: detail, error, isPlaceholderData, refetch } = useDomainDetail(id, open);
   const missing = error instanceof ApiError && error.status === 404;
-  // The list already knows the name and expiry, so the title never flashes empty.
+  // The list already knows the domain fields, so the sheet opens instantaneously.
   const known = detail ?? list?.find((domain) => domain.id === id);
   return (
     <Sheet
@@ -162,7 +173,7 @@ function SheetForDomain({ id, open, onClose }: { id: number; open: boolean; onCl
       {missing ? (
         <Empty title={t.detail.notFound} />
       ) : detail ? (
-        <SheetBody domain={detail} onClose={onClose} />
+        <SheetBody domain={detail} loadingHistory={isPlaceholderData} onClose={onClose} />
       ) : error ? (
         <div className="px-4 sm:px-5">
           <LoadError message={t.detail.loadError} onRetry={() => void refetch()} />

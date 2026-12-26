@@ -66,10 +66,40 @@ func TestRDAP(t *testing.T) {
 }
 
 func TestWHOIS(t *testing.T) {
-	for _, v := range []string{"2028.09.13", "13.09.2028", "13-Sep-2028", "2028-09-13 12:00:00 UTC", "2028-09-13T10:00:00Z", "2028-09-13"} {
+	for _, v := range []string{
+		"2028.09.13", "13.09.2028", "1.6.2028 12:00:00", "13-Sep-2028",
+		"2028-09-13 12:00:00 UTC", "2028-09-13T10:00:00Z", "2028-09-13",
+		"20280913", "2028/09/13",
+	} {
 		if parseWHOIS("Registry Expiry Date: "+v).Expiry == 0 {
 			t.Fatal(v)
 		}
+	}
+	// JPRS (.jp) bracketed format & .ir hyphenated format
+	if parseWHOIS("[Expires on]                    2028/09/13").Expiry == 0 {
+		t.Fatal("jprs bracketed format")
+	}
+	if parseWHOIS("expire-date: 2028-09-13").Expiry == 0 {
+		t.Fatal("expire-date format")
+	}
+	// Private PSL suffixes without a dedicated expiry WHOIS (e.g. eu.org) return no_expiry without querying parent TLD.
+	c := New()
+	var seenHost, seenQuery string
+	c.query = func(_ context.Context, h, q string) (string, error) {
+		seenHost, seenQuery = h, q
+		return "", errors.New("should not be queried")
+	}
+	res := c.whois(context.Background(), "sample.eu.org")
+	if seenHost != "" || res.Code != "no_expiry" {
+		t.Fatalf("eu.org whois = (%q, %q, %+v)", seenHost, seenQuery, res)
+	}
+	c.query = func(_ context.Context, h, q string) (string, error) {
+		seenHost, seenQuery = h, q
+		return "Registry Expiry Date: 2028-09-13T00:00:00Z\n", nil
+	}
+	res = c.whois(context.Background(), "demo.uk.com")
+	if seenHost != "whois.centralnic.com" || res.Code != "" || res.Expiry == 0 {
+		t.Fatalf("uk.com whois = (%q, %+v)", seenHost, res)
 	}
 	for s, want := range map[string]string{"limit exceeded": "rate_limited", "No match for": "not_found", "unrelated": "no_expiry"} {
 		if parseWHOIS(s).Code != want {

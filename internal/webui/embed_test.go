@@ -13,5 +13,8 @@ func TestSPA(t *testing.T) {
 		if w.Code != status || status == 200 && !strings.Contains(w.Body.String(), "GeekDomainWatch") {
 			t.Fatal(path, w.Code)
 		}
+		if got := w.Header().Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s Cache-Control = %q, want no-store", path, got)
+		}
 	}
 }

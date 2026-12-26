@@ -1,13 +1,29 @@
+import { LoaderCircle } from "lucide-react";
 import { NotificationStatusBadge } from "@/components/notifications/NotificationStatusBadge";
 import { Badge } from "@/components/ui/badge";
+import { Skeleton } from "@/components/ui/feedback";
 import { Table, Td, Th } from "@/components/ui/table";
 import { useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import type { CheckLog, DomainDetail } from "@/types/api";
 
-export function HistoryTab({ domain }: { domain: DomainDetail }) {
+export function HistoryTab({ domain, loading = false }: { domain: DomainDetail; loading?: boolean }) {
   const { t } = useI18n();
   const { format } = useMe();
+
+  if (loading) {
+    return (
+      <div role="status" aria-busy="true" className="space-y-3 px-4 py-4 sm:px-5">
+        <div className="flex items-center gap-2 text-xs text-muted-foreground">
+          <LoaderCircle aria-hidden className="size-3.5 animate-spin text-brand" />
+          <span>{t.common.loading}</span>
+        </div>
+        <Skeleton className="h-9" />
+        <Skeleton className="h-9" />
+        <Skeleton className="h-9" />
+      </div>
+    );
+  }
 
   function subject(log: CheckLog) {
     if (log.kind === "domain") return domain.name;

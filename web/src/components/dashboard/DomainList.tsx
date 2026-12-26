@@ -1,3 +1,4 @@
+import { useQueryClient } from "@tanstack/react-query";
 import { Mail, Pause, Search, Send, TriangleAlert } from "lucide-react";
 import { ToggleGroup } from "radix-ui";
 import { useDeferredValue, useMemo, useState } from "react";
@@ -13,6 +14,7 @@ import { Empty, Skeleton } from "@/components/ui/feedback";
 import { Input, Select } from "@/components/ui/input";
 import { Table, Td, Th } from "@/components/ui/table";
 import { Tooltip } from "@/components/ui/tooltip";
+import { prefetchDomainDetail } from "@/hooks/use-api";
 import { useMedia } from "@/hooks/use-media";
 import { useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
@@ -25,6 +27,7 @@ import {
   type DomainFilter,
   type DomainSort,
 } from "@/lib/domain-status";
+import { loadAddDomainDialog } from "@/lib/prefetch";
 import { cn } from "@/lib/utils";
 import type { Domain } from "@/types/api";
 
@@ -35,11 +38,15 @@ const MAX_PILLS = 3;
 
 function NameCell({ domain }: { domain: Domain }) {
   const { t } = useI18n();
+  const client = useQueryClient();
+  const warm = () => prefetchDomainDetail(client, domain.id);
   return (
     <div className="min-w-0">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
         <Link
           href={`/domains/${domain.id}`}
+          onMouseEnter={warm}
+          onFocus={warm}
           className="rounded-sm text-sm font-semibold break-all outline-none hover:text-brand-ink focus-visible:ring-3 focus-visible:ring-ring"
         >
           {domain.name}
@@ -140,9 +147,11 @@ function ChannelCell({ domain, channels }: { domain: Domain; channels: ActiveCha
 
 function DetailLink({ domain }: { domain: Domain }) {
   const { t } = useI18n();
+  const client = useQueryClient();
+  const warm = () => prefetchDomainDetail(client, domain.id);
   return (
     <Button variant="outline" size="sm" asChild>
-      <Link href={`/domains/${domain.id}`} aria-label={`${domain.name}: ${t.table.detail}`}>
+      <Link href={`/domains/${domain.id}`} onMouseEnter={warm} onFocus={warm} aria-label={`${domain.name}: ${t.table.detail}`}>
         {t.table.detail}
       </Link>
     </Button>
@@ -234,17 +243,34 @@ export function DomainList({ domains, channels, onAdd }: Props) {
 
   if (!domains) {
     return (
-      <Card className="space-y-3 p-5">
-        {[0, 1, 2, 3].map((row) => (
-          <Skeleton key={row} className="h-11" />
-        ))}
+      <Card className="overflow-hidden">
+        <div className="flex flex-wrap items-center gap-2.5 border-b px-4 py-3 sm:px-5">
+          <Skeleton className="h-8.5 w-full sm:w-64" />
+          <Skeleton className="h-7.5 w-60" />
+          <Skeleton className="ml-auto h-8.5 w-36 max-sm:w-full" />
+        </div>
+        <div className="space-y-3 p-4 sm:p-5">
+          {[0, 1, 2, 3].map((row) => (
+            <Skeleton key={row} className="h-11" />
+          ))}
+        </div>
       </Card>
     );
   }
   if (domains.length === 0) {
+    const warmAdd = () => {
+      void loadAddDomainDialog();
+    };
     return (
       <Card>
-        <Empty title={t.table.emptyTitle} action={<Button onClick={onAdd}>{t.nav.addDomain}</Button>}>
+        <Empty
+          title={t.table.emptyTitle}
+          action={
+            <Button onClick={onAdd} onMouseEnter={warmAdd} onFocus={warmAdd}>
+              {t.nav.addDomain}
+            </Button>
+          }
+        >
           {t.table.emptyBody}
         </Empty>
       </Card>

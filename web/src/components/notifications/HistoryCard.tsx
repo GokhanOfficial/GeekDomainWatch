@@ -5,14 +5,14 @@ import { Card, CardHeader } from "@/components/ui/card";
 import { Empty, LoadError, Skeleton } from "@/components/ui/feedback";
 import { Select } from "@/components/ui/input";
 import { Table, Td, Th } from "@/components/ui/table";
-import { useDomains, useNotificationHistory } from "@/hooks/use-api";
+import { DEFAULT_HISTORY_PAGE_SIZE, useDomains, useNotificationHistory } from "@/hooks/use-api";
 import { useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
-import type { Channel, NotificationItem, NotificationStatus } from "@/types/api";
+import type { Channel, NotificationItem, NotificationQuery, NotificationStatus } from "@/types/api";
 import { NotificationStatusBadge } from "./NotificationStatusBadge";
 
-const PAGE_SIZE = 15;
+const PAGE_SIZE = DEFAULT_HISTORY_PAGE_SIZE;
 const STATUSES: NotificationStatus[] = ["sent", "pending", "failed", "skipped"];
 
 function Row({ item }: { item: NotificationItem }) {
@@ -59,13 +59,14 @@ export function HistoryCard() {
   const [status, setStatus] = useState<NotificationStatus | "">("");
   const [domainId, setDomainId] = useState("");
   const [page, setPage] = useState(1);
-  const { data, isError, isPlaceholderData, refetch } = useNotificationHistory({
-    channel: channel || undefined,
-    status: status || undefined,
-    domain_id: domainId ? Number(domainId) : undefined,
+  const queryParams: NotificationQuery = {
+    ...(channel ? { channel } : {}),
+    ...(status ? { status } : {}),
+    ...(domainId ? { domain_id: Number(domainId) } : {}),
     page,
     page_size: PAGE_SIZE,
-  });
+  };
+  const { data, isError, isPlaceholderData, refetch } = useNotificationHistory(queryParams);
   const filtered = Boolean(channel || status || domainId);
 
   return (

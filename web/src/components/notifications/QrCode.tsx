@@ -17,3 +17,5 @@ export function QrCode({ text, label }: { text: string; label: string }) {
     </svg>
   );
 }
+
+export default QrCode;

@@ -56,8 +56,20 @@ func ParseInput(raw string) (string, string, error) {
 		return "", "", e
 	}
 	d, e := publicsuffix.EffectiveTLDPlusOne(h)
-	if _, icann := publicsuffix.PublicSuffix(h); !icann || e != nil {
+	if e != nil {
 		return "", "", invalid
+	}
+	suffix, icann := publicsuffix.PublicSuffix(h)
+	if !icann {
+		// Accept registered PSL private suffixes (e.g. eu.org, uk.com, github.io, pages.dev)
+		// whose top-level label is a real ICANN TLD, while rejecting unknown/local TLDs.
+		dot := strings.LastIndexByte(suffix, '.')
+		if dot < 0 {
+			return "", "", invalid
+		}
+		if _, topICANN := publicsuffix.PublicSuffix(suffix[dot+1:]); !topICANN {
+			return "", "", invalid
+		}
 	}
 	return d, h, nil
 }

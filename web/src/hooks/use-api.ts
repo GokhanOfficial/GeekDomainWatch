@@ -1,9 +1,9 @@
-import { useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient, type QueryClient, type QueryKey } from "@tanstack/react-query";
 import { toast } from "@/components/ui/toast";
 import { useI18n } from "@/i18n";
 import { api, isAuthError } from "@/lib/api";
 import { isAwaitingFirstCheck } from "@/lib/domain-status";
-import type { Domain, NotificationQuery } from "@/types/api";
+import type { Domain, DomainDetail, NotificationQuery } from "@/types/api";
 
 export const keys = {
   domains: ["domains"],
@@ -12,6 +12,9 @@ export const keys = {
   notifications: ["notifications"],
   admin: ["admin"],
 };
+
+export const DEFAULT_HISTORY_PAGE_SIZE = 15;
+export const DEFAULT_HISTORY_QUERY: NotificationQuery = { page: 1, page_size: DEFAULT_HISTORY_PAGE_SIZE };
 
 const FIRST_CHECK_WINDOW_SECS = 180;
 
@@ -29,7 +32,23 @@ export function useDomains() {
 }
 
 export function useDomainDetail(id: number, enabled: boolean) {
-  return useQuery({ queryKey: keys.domain(id), queryFn: ({ signal }) => api.domain(id, signal), enabled });
+  const client = useQueryClient();
+  return useQuery({
+    queryKey: keys.domain(id),
+    queryFn: ({ signal }) => api.domain(id, signal),
+    enabled,
+    placeholderData: (): DomainDetail | undefined => {
+      const cached = client.getQueryData<Domain[]>(keys.domains)?.find((domain) => domain.id === id);
+      return cached ? { ...cached, check_logs: [], notifications: [] } : undefined;
+    },
+  });
+}
+
+export function prefetchDomainDetail(client: QueryClient, id: number) {
+  void client.prefetchQuery({
+    queryKey: keys.domain(id),
+    queryFn: ({ signal }) => api.domain(id, signal),
+  });
 }
 
 export function useNotificationSettings(pollMs: number | false = false) {
@@ -44,7 +63,7 @@ export function useNotificationHistory(params: NotificationQuery) {
   return useQuery({
     queryKey: [...keys.notifications, params],
     queryFn: ({ signal }) => api.notifications(params, signal),
-    placeholderData: (previous) => previous,
+    placeholderData: keepPreviousData,
   });
 }
 

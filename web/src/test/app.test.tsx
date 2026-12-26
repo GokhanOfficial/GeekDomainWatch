@@ -134,6 +134,47 @@ describe("dashboard", () => {
     await waitFor(() => expect(domain.custom_domain_days).toBeNull());
     expect(calls.find((call) => call.method === "PATCH")?.body).toEqual({ custom_domain_days: null });
   });
+
+  it("renders domain facts and SSL targets immediately from cache while detail logs stream", async () => {
+    let releaseDetail!: () => void;
+    const detailGate = new Promise<void>((resolve) => {
+      releaseDetail = resolve;
+    });
+    const { backend } = mockApi();
+    const first = backend.domains()[0]!;
+    const baseFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      if (url === `/api/v1/domains/${first.id}` && (!init?.method || init.method === "GET")) {
+        await detailGate;
+      }
+      return baseFetch(url, init);
+    });
+
+    renderApp();
+    const link = (await screen.findAllByRole("link", { name: first.name }))[0]!;
+    await userEvent.click(link);
+
+    // Facts and SSL targets appear immediately from keys.domains placeholderData.
+    const sheet = await screen.findByRole("dialog", { name: first.name });
+    expect(within(sheet).getByText(first.registrar)).toBeInTheDocument();
+    expect(within(sheet).getByText(`${first.ssl_targets[0]!.host}:${first.ssl_targets[0]!.port}`)).toBeInTheDocument();
+
+    // History tab indicates loading while detail request is still in flight.
+    await userEvent.click(within(sheet).getByRole("tab", { name: /Geçmiş/ }));
+    expect(within(sheet).getByRole("status")).toBeInTheDocument();
+
+    releaseDetail();
+    await waitFor(() => expect(within(sheet).queryByRole("status")).not.toBeInTheDocument());
+  });
+
+  it("prefetches notifications query when hovering the navigation link", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    const navLink = await screen.findByRole("link", { name: "Bildirimler" });
+    expect(calls.some((call) => call.path.startsWith("/notifications"))).toBe(false);
+    await userEvent.hover(navLink);
+    await waitFor(() => expect(calls.some((call) => call.path === "/notifications?page=1&page_size=15")).toBe(true));
+  });
 });
 
 describe("notifications", () => {

@@ -1,11 +1,14 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState, type ReactNode } from "react";
 import { BrandMark } from "@/components/BrandMark";
+import { PageSkeleton } from "@/components/layout/PageSkeleton";
 import { ThemeAndLocale } from "@/components/ThemeAndLocale";
 import { Button } from "@/components/ui/button";
+import { Skeleton } from "@/components/ui/feedback";
 import { useI18n } from "@/i18n";
 import type { ApiError } from "@/lib/api";
 import { browser, canAutoRedirect, loginUrl, markRedirect, redirectKind, type RedirectKind } from "@/lib/auth-redirect";
+import { parseRoute } from "@/lib/router";
 
 function Shell({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
   return (
@@ -25,10 +28,30 @@ function Shell({ title, children, action }: { title: string; children?: ReactNod
 
 export function LoadingScreen() {
   const { t } = useI18n();
+  const route = parseRoute(window.location.pathname);
   return (
-    <div role="status" className="grid min-h-dvh place-items-center">
-      <BrandMark className="size-12 animate-pulse" />
+    <div role="status" aria-busy="true">
       <span className="sr-only">{t.auth.loading}</span>
+      <header aria-hidden className="sticky top-0 z-30 border-b bg-card">
+        <div className="mx-auto flex max-w-[78rem] flex-wrap items-center gap-x-3.5 px-4 sm:h-13 sm:flex-nowrap sm:px-6">
+          <div className="flex h-12 items-center gap-2 text-[0.9375rem] font-semibold tracking-[-0.02em] sm:h-auto">
+            <BrandMark />
+            <span>GeekDomainWatch</span>
+          </div>
+          <span className="h-4.5 w-px shrink-0 bg-border max-sm:hidden" />
+          <div className="order-last -mx-4 flex h-10 w-[calc(100%+2rem)] items-center gap-3 border-t px-4 sm:order-none sm:mx-0 sm:h-full sm:w-auto sm:border-t-0 sm:px-0">
+            <Skeleton className="h-4 w-12" />
+            <Skeleton className="h-4 w-20" />
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <Skeleton className="h-7.5 w-24" />
+            <Skeleton className="size-7.5" />
+          </div>
+        </div>
+      </header>
+      <main className="mx-auto max-w-[78rem] space-y-4 px-4 py-4 sm:px-6 sm:py-5">
+        <PageSkeleton page={route.page} />
+      </main>
     </div>
   );
 }
