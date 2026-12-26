@@ -1,0 +1,27 @@
+# Binaries & build artifacts
+/bin/
+/geekdomainwatch
+*.exe
+*.test
+*.out
+coverage.out
+
+# Local environment & data
+.env
+.env.*
+!.env.example
+/data/
+*.db
+*.db-shm
+*.db-wal
+
+# Frontend
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+!web/dist/index.html
+
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
