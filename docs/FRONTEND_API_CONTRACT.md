@@ -142,7 +142,7 @@ Request: `{"confirm":"DELETE"}`. The next `GET /me` must create a fresh, empty p
 }
 ```
 
-- `expiry_source`: `rdap`, `whois` or `""`.
+- `expiry_source`: `rdap`, `whois`, `psl` or `""`. For private suffixes without a supported expiry lookup, `psl` carries a null expiry and no error. SSL targets remain independent.
 - `last_error`: `""` or one of `not_found`, `no_expiry`, `rate_limited`, `timeout`, `network`, `parse`, `tls`, `blocked`, `other`.
 - `last_checked_at` **must change after every finished check, including a failed one**, on the domain and on each target.
   The UI detects the end of a check this way.

@@ -99,3 +99,25 @@ func TestBackoff(t *testing.T) {
 		t.Fatal("no jitter")
 	}
 }
+
+func TestPrivateSuffixClearsLegacyFailureWithoutEpochExpiry(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.User("u", "", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec("INSERT INTO domains(user_id,name,created_at,next_check_at,fail_count,last_error) VALUES('u','example.com',1,1,2,'no_expiry')"); err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, fake{}, 1, nil)
+	if err := w.save(db.Row{"domain_id": int64(1)}, "d:1", checker.Result{Source: "psl"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.One(s, "SELECT d.expires_at,d.expiry_source,d.fail_count,d.last_error,l.status,l.expires_at logged FROM domains d JOIN check_logs l ON l.domain_id=d.id")
+	if err != nil || row["expires_at"] != nil || row["logged"] != nil || row.String("expiry_source") != "psl" || row.Int("fail_count") != 0 || row.String("last_error") != "" || row.String("status") != "ok" {
+		t.Fatal(row, err)
+	}
+}

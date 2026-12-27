@@ -21,9 +21,13 @@ import { TargetsTab } from "./TargetsTab";
 function Facts({ domain }: { domain: Domain }) {
   const { t } = useI18n();
   const { format } = useMe();
+  const privateSuffix = domain.expiry_source === "psl";
   const facts = [
-    { label: t.detail.expiry, value: domain.expires_at === null ? t.common.unknown : format.date(domain.expires_at) },
-    { label: t.detail.registrar, value: domain.registrar || t.common.unknown },
+    {
+      label: t.detail.expiry,
+      value: privateSuffix ? t.table.untrackedExpiry : domain.expires_at === null ? t.common.unknown : format.date(domain.expires_at),
+    },
+    { label: t.detail.registrar, value: privateSuffix ? "—" : domain.registrar || t.common.unknown },
     { label: t.detail.source, value: domain.expiry_source ? domain.expiry_source.toUpperCase() : t.common.unknown },
     {
       label: t.detail.lastCheck,
@@ -137,6 +141,7 @@ function SheetBody({
 
 function ExpiryBadge({ domain }: { domain: Domain }) {
   const { t } = useI18n();
+  if (domain.expiry_source === "psl") return <Badge>{t.table.privateSuffix}</Badge>;
   if (domain.remaining_days === null) {
     return <Badge>{isAwaitingFirstCheck(domain) ? t.table.pending : t.common.unknown}</Badge>;
   }

@@ -129,6 +129,8 @@ export const en: Dictionary = {
     detail: "Details",
     paused: "Paused",
     pending: "First check queued",
+    untrackedExpiry: "Expiry tracking unavailable",
+    privateSuffix: "Private suffix",
     noRegistrar: "Registrar unknown",
     noTargets: "SSL not watched",
     channelOn: (name) => `${name}: on`,

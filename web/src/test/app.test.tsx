@@ -66,6 +66,19 @@ describe("session gate", () => {
 });
 
 describe("dashboard", () => {
+  it("explains unavailable private suffix expiry in the list and details", async () => {
+    const { backend } = mockApi();
+    const item = backend.domains()[0]!;
+    Object.assign(item, { expiry_source: "psl", expires_at: null, remaining_days: null, registrar: "" });
+    renderApp();
+    await screen.findByText("Bitiş tarihi izlenemiyor");
+    await userEvent.click(screen.getByRole("link", { name: item.name }));
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    expect(within(sheet).getByText("Bitiş tarihi izlenemiyor")).toBeInTheDocument();
+    expect(within(sheet).queryByText("Bilinmiyor")).not.toBeInTheDocument();
+    expect(within(sheet).getByText(item.ssl_targets[0]!.host + ":443")).toBeInTheDocument();
+  });
+
   it("hides admin navigation from regular users", async () => {
     mockApi({ admin: false });
     window.history.replaceState(null, "", "/admin");

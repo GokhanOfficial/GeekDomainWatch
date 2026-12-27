@@ -272,7 +272,10 @@ func (w *Worker) save(v db.Row, key string, r checker.Result, duration time.Dura
 		if r.Code == "" {
 			status = "ok"
 			fail = 0
-			expiry = r.Expiry
+			// A PSL classification has no date. Storing zero would mark it expired.
+			if r.Source != checker.SourcePSL {
+				expiry = r.Expiry
+			}
 			if notify.Day(r.Expiry) != notify.Day(old.Int("expires_at")) {
 				if _, e = tx.Exec("DELETE FROM notifications WHERE subject_key=? AND status='pending'", key); e != nil {
 					return e

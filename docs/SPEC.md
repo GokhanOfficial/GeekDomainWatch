@@ -111,7 +111,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
    - `name TEXT NOT NULL` (normalized registrable ASCII/punycode domain)
    - `registrar TEXT NOT NULL DEFAULT ''`
    - `expires_at INTEGER` (nullable unix timestamp)
-   - `expiry_source TEXT NOT NULL DEFAULT ''` (`rdap` | `whois` | `''`)
+   - `expiry_source TEXT NOT NULL DEFAULT ''` (`rdap` | `whois` | `psl` | `''`)
    - `last_checked_at INTEGER`
    - `next_check_at INTEGER NOT NULL`
    - `fail_count INTEGER NOT NULL DEFAULT 0`
@@ -147,7 +147,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
    - `target_id INTEGER REFERENCES ssl_targets(id) ON DELETE CASCADE`
    - `kind TEXT NOT NULL` (`domain` | `ssl`)
    - `status TEXT NOT NULL` (`ok` | `error`)
-   - `source TEXT NOT NULL DEFAULT ''` (`rdap` | `whois` | `tls`)
+   - `source TEXT NOT NULL DEFAULT ''` (`rdap` | `whois` | `psl` | `tls`)
    - `expires_at INTEGER`
    - `error_code TEXT NOT NULL DEFAULT ''`
    - `duration_ms INTEGER NOT NULL DEFAULT 0`
@@ -202,13 +202,14 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
 `not_found`, `no_expiry`, `rate_limited`, `timeout`, `network`, `parse`, `tls`, `blocked`, `other`.
 
 ### Domain Lookup Flow
-1. Normalize input (`domain.ParseInput`): strip scheme/userinfo/path/query/fragment/port/trailing dot, lowercase, IDN punycode (`idna.Lookup.ToASCII`), validate labels (`<=63`, total `<=253`, no leading/trailing `-`, reject IPv4/IPv6), ICANN PSL (`publicsuffix.EffectiveTLDPlusOne` + verify `icann == true`).
+1. Normalize input (`domain.ParseInput`): strip scheme/userinfo/path/query/fragment/port/trailing dot, lowercase, IDN punycode (`idna.Lookup.ToASCII`), validate labels (`<=63`, total `<=253`, no leading/trailing `-`, reject IPv4/IPv6), resolve the registrable domain with the Public Suffix List (PSL) and require a recognized top-level domain. For private suffixes without a supported registry endpoint, skip RDAP and WHOIS, report source `psl` with null expiry and no error, and continue SSL monitoring.
 2. **RDAP (`https://rdap.org/domain/{domain}`):** 10s timeout, 1 MB response cap, SSRF-guarded HTTP transport (max 5 redirects, each hop SSRF-guarded). Parse `events` for `expiration`/`expiry` and optional registrar `entities`.
 3. **WHOIS Fallback:** Triggered whenever RDAP returns `NoExpiry`, `RateLimited` (429), `NotFound`, `Timeout`, `Network`, `Parse`, or `Other`.
    - Resolve TLD WHOIS host via `whois.iana.org:43` (cached in memory with 24h TTL, validated hostname).
    - Query port 43 over SSRF-guarded TCP (`connect=5s`, `rw=8s`, max 256 KB). If read times out before EOF, treat as `timeout` (never treat truncated partial read as `no_expiry`).
    - If registry response lacks an expiry field and contains `Registrar WHOIS Server:` / `Whois Server:` / `refer:` pointing to a different valid hostname, perform at most 1 SSRF-guarded referral hop.
    - Parse expiry with priority-ordered keys (normalizing TRABIS dot padding like `Expires on..............:`) and flexible date parser (`RFC3339`, `UTC`/`GMT`, `2028-Sep-13.`, `YYYY-MM-DD`, `YYYY.MM.DD`, `DD.MM.YYYY`, `DD-Mon-YYYY`, etc.).
+   - For TRABIS, read `Organization Name` only within the `** Registrar:` section when the inline registrar is blank.
    - Detect text rate-limit (`limit exceeded`, `query rate`, `too many requests`, `try again later`) and not-found phrases.
 
 ### SSL Lookup Flow

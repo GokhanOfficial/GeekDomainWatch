@@ -52,10 +52,23 @@ func Open(path string) (*Store, error) {
 			if _, e := tx.Exec(initial); e != nil {
 				return e
 			}
-			_, e := tx.Exec("PRAGMA user_version=1")
+			if _, e := tx.Exec("PRAGMA user_version=1"); e != nil {
+				return e
+			}
+		}
+		// Refresh legacy results once through the normal worker. Keep the
+		// schema version compatible and leave rate limits and SSL jobs intact.
+		res, e := tx.Exec("INSERT OR IGNORE INTO meta VALUES('psl_trabis_refresh', '1')")
+		if e != nil {
 			return e
 		}
-		return nil
+		if n, e := res.RowsAffected(); e != nil || n == 0 {
+			return e
+		}
+		_, e = tx.Exec(`UPDATE domains SET next_check_at=0
+			WHERE (last_error='no_expiry' AND expiry_source='')
+			   OR (last_error='' AND expiry_source='whois' AND registrar='' AND name LIKE '%.tr')`)
+		return e
 	})
 	if e != nil {
 		d.Close()

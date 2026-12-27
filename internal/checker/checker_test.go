@@ -82,22 +82,30 @@ func TestWHOIS(t *testing.T) {
 	if parseWHOIS("expire-date: 2028-09-13").Expiry == 0 {
 		t.Fatal("expire-date format")
 	}
-	// Private PSL suffixes without a dedicated expiry WHOIS (e.g. eu.org) return no_expiry without querying parent TLD.
+	// A private suffix without a registry endpoint must not look like a failed WHOIS lookup.
 	c := New()
 	var seenHost, seenQuery string
 	c.query = func(_ context.Context, h, q string) (string, error) {
 		seenHost, seenQuery = h, q
 		return "", errors.New("should not be queried")
 	}
-	res := c.whois(context.Background(), "sample.eu.org")
-	if seenHost != "" || res.Code != "no_expiry" {
-		t.Fatalf("eu.org whois = (%q, %q, %+v)", seenHost, seenQuery, res)
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unexpected parent RDAP query")
+	}))
+	defer server.Close()
+	c.base = server.URL
+	c.client = server.Client()
+	for _, lookup := range []func(context.Context, string) Result{c.Domain, c.whois} {
+		res := lookup(context.Background(), "sample.eu.org")
+		if seenHost != "" || res.Code != "" || res.Source != "psl" || res.Expiry != 0 {
+			t.Fatalf("private suffix lookup = (%q, %q, %+v)", seenHost, seenQuery, res)
+		}
 	}
 	c.query = func(_ context.Context, h, q string) (string, error) {
 		seenHost, seenQuery = h, q
 		return "Registry Expiry Date: 2028-09-13T00:00:00Z\n", nil
 	}
-	res = c.whois(context.Background(), "demo.uk.com")
+	res := c.whois(context.Background(), "demo.uk.com")
 	if seenHost != "whois.centralnic.com" || res.Code != "" || res.Expiry == 0 {
 		t.Fatalf("uk.com whois = (%q, %+v)", seenHost, res)
 	}

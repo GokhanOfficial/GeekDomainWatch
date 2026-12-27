@@ -134,10 +134,9 @@ func (c *Checker) whois(ctx context.Context, d string) Result {
 		host = specialWHOIS[d[dot+1:]]
 	}
 	if host == "" {
-		// Private PSL suffixes without a dedicated expiry WHOIS (e.g. eu.org, github.io, pages.dev)
-		// are not registered at the parent TLD WHOIS; report no_expiry instead of a false not_found/network error.
+		// The parent registry cannot report expiry for these private suffixes.
 		if isNoExpiryPrivateZone(d) {
-			return Result{Code: "no_expiry"}
+			return Result{Source: SourcePSL}
 		}
 		host, e = c.registry(ctx, d[strings.LastIndexByte(d, '.')+1:])
 		if e != nil {
@@ -171,10 +170,35 @@ func (c *Checker) whois(ctx context.Context, d string) Result {
 	return final
 }
 
+// trabisRegistrar reads the organization from the "** Registrar:" section of
+// .tr WHOIS replies. Other sections, such as the registrant, may carry the same
+// key, so the lookup stops at the next "**" header.
+func trabisRegistrar(s string) string {
+	inside := false
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if header, ok := strings.CutPrefix(line, "**"); ok {
+			inside = strings.EqualFold(strings.TrimSpace(header), "registrar:")
+			continue
+		}
+		if !inside {
+			continue
+		}
+		k, v, _ := strings.Cut(line, ":")
+		if v = strings.TrimSpace(v); v != "" && strings.EqualFold(strings.TrimSpace(k), "organization name") {
+			return v
+		}
+	}
+	return ""
+}
+
 func parseWHOIS(s string) Result {
 	lower := strings.ToLower(s)
 	f := fields(s)
 	r := Result{Registrar: f["registrar"], Code: "no_expiry"}
+	if r.Registrar == "" {
+		r.Registrar = trabisRegistrar(s)
+	}
 	for _, k := range []string{"registry expiry date", "registrar registration expiration date", "expiration date", "expiry date", "expires on", "paid-till", "expires", "expiration time", "expire date", "expire-date", "domain expiration date", "expiry", "expiration", "valid until", "renewal date", "free-date", "expire"} {
 		if dt, ok := date(f[k]); ok {
 			r.Expiry = dt.Unix()

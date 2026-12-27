@@ -16,6 +16,9 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+// SourcePSL indicates a private suffix with no supported expiry lookup.
+const SourcePSL = "psl"
+
 type Result struct {
 	Expiry    int64  `json:"expires_at"`
 	Source    string `json:"source"`
@@ -81,7 +84,7 @@ func read(r io.Reader, limit int64) ([]byte, error) {
 
 func (c *Checker) Domain(ctx context.Context, d string) Result {
 	if isNoExpiryPrivateZone(d) {
-		return Result{Source: "whois", Code: "no_expiry"}
+		return Result{Source: SourcePSL}
 	}
 	r := c.rdap(ctx, d)
 	if r.Expiry != 0 {

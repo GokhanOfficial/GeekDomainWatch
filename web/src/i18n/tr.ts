@@ -127,6 +127,8 @@ export const tr = {
     detail: "Detay",
     paused: "Duraklatıldı",
     pending: "İlk kontrol sırada",
+    untrackedExpiry: "Bitiş tarihi izlenemiyor",
+    privateSuffix: "Özel uzantı",
     noRegistrar: "Registrar bilinmiyor",
     noTargets: "SSL izlenmiyor",
     channelOn: (name: string) => `${name}: açık`,

@@ -59,9 +59,13 @@ export function HistoryTab({ domain, loading = false }: { domain: DomainDetail; 
                 </Td>
                 <Td>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    <Badge tone={log.status === "ok" ? "ok" : "warn"}>
-                      {log.status === "ok" ? t.detail.ok : t.detail.error}
-                    </Badge>
+                    {log.source === "psl" ? (
+                      <Badge>{t.table.untrackedExpiry}</Badge>
+                    ) : (
+                      <Badge tone={log.status === "ok" ? "ok" : "warn"}>
+                        {log.status === "ok" ? t.detail.ok : t.detail.error}
+                      </Badge>
+                    )}
                     <span className="text-xs text-muted-foreground tabular-nums">
                       {log.status === "error"
                         ? (t.checkErrors[log.error_code] ?? log.error_code)

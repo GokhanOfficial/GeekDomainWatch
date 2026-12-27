@@ -66,7 +66,9 @@ function NameCell({ domain }: { domain: Domain }) {
           </Tooltip>
         )}
       </div>
-      <p className="mt-0.5 truncate text-xs text-muted-foreground">{domain.registrar || t.table.noRegistrar}</p>
+      <p className="mt-0.5 truncate text-xs text-muted-foreground">
+        {domain.expiry_source === "psl" ? t.table.privateSuffix : domain.registrar || t.table.noRegistrar}
+      </p>
     </div>
   );
 }
@@ -74,6 +76,7 @@ function NameCell({ domain }: { domain: Domain }) {
 function ExpiryCell({ domain }: { domain: Domain }) {
   const { t } = useI18n();
   const { format } = useMe();
+  if (domain.expiry_source === "psl") return <Badge>{t.table.untrackedExpiry}</Badge>;
   if (domain.remaining_days === null || domain.expires_at === null) {
     return (
       <span className="text-xs text-muted-foreground">

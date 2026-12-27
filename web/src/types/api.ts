@@ -68,7 +68,7 @@ export interface Domain {
   registrar: string;
   expires_at: number | null;
   remaining_days: number | null;
-  expiry_source: "rdap" | "whois" | "";
+  expiry_source: "rdap" | "whois" | "psl" | "";
   last_checked_at: number | null;
   next_check_at: number;
   fail_count: number;
@@ -88,7 +88,7 @@ export interface CheckLog {
   target_id: number | null;
   kind: CheckKind;
   status: "ok" | "error";
-  source: "rdap" | "whois" | "tls" | "";
+  source: "rdap" | "whois" | "psl" | "tls" | "";
   expires_at: number | null;
   error_code: CheckErrorCode | "";
   duration_ms: number;

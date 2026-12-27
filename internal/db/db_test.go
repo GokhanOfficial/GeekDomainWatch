@@ -125,3 +125,43 @@ func TestPruneOnlyStaleRecords(t *testing.T) {
 		t.Fatal(e)
 	}
 }
+
+func TestRefreshLegacyRegistrationsOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	d, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.Exec(initial); err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.Exec(`PRAGMA user_version=1;
+INSERT INTO users(kratos_id,created_at,last_seen_at) VALUES('u',1,1);
+INSERT INTO domains(user_id,name,created_at,next_check_at,expiry_source,last_error) VALUES
+ ('u','example.com',1,100,'','no_expiry'),
+ ('u','example.com.tr',1,100,'whois',''),
+ ('u','example.net.tr',1,100,'whois','rate_limited'),
+ ('u','example.org',1,100,'whois','');`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{2, 0} {
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		err = s.QueryRow("SELECT count(*) FROM domains WHERE next_check_at=0 AND id IN (1,2)").Scan(&n)
+		if err != nil || n != want {
+			t.Fatal(n, err)
+		}
+		if err = s.QueryRow("SELECT count(*) FROM domains WHERE next_check_at=0").Scan(&n); err != nil || n != want {
+			t.Fatal(n, err)
+		}
+		if _, err = s.Exec("UPDATE domains SET next_check_at=100"); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+}
