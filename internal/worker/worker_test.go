@@ -121,3 +121,61 @@ func TestPrivateSuffixClearsLegacyFailureWithoutEpochExpiry(t *testing.T) {
 		t.Fatal(row, err)
 	}
 }
+
+func TestUnpublishedExpiryKeepsRegistrarAndNoError(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.User("u", "", false, ""); err != nil {
+		t.Fatal(err)
+	}
+	id, err := s.Add("u", "example.com", false, 443, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, fake{}, 1, nil)
+	if err = w.save(db.Row{"domain_id": id}, "d:1", checker.Result{Source: checker.SourceUnpublished, Registrar: "Example Registrar"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.One(s, "SELECT d.expires_at,d.registrar,d.last_error,d.fail_count,l.expires_at logged,l.status FROM domains d JOIN check_logs l ON l.domain_id=d.id")
+	if err != nil || row["expires_at"] != nil || row["logged"] != nil || row.String("registrar") != "Example Registrar" || row.String("last_error") != "" || row.Int("fail_count") != 0 || row.String("status") != "ok" {
+		t.Fatal(row, err)
+	}
+}
+
+func TestManualRegistrationNeverSharedOrOverwritten(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, uid := range []string{"a", "b"} {
+		if err := s.User(uid, "", false, ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Add(uid, "example.com", false, 443, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Exec("UPDATE domains SET manual_expires_at=2100000000,manual_registrar='Private' WHERE id=1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec("INSERT INTO notifications(user_id,domain_id,kind,channel,subject_key,expiry_day,expires_at,threshold_days,status,next_attempt_at,created_at) VALUES('a',1,'domain','email','d:1','2036-07-18',2100000000,1,'pending',0,1)"); err != nil {
+		t.Fatal(err)
+	}
+	w := New(s, fake{make(chan string, 1)}, 1, nil)
+	result := checker.Result{Source: "rdap", Expiry: 2000000000, Registrar: "Public"}
+	if err := w.save(db.Row{"domain_id": int64(1)}, "d:1", result, 0); err != nil {
+		t.Fatal(err)
+	}
+	got, err := w.registration(context.Background(), db.Row{"domain_id": int64(2), "host": "example.com", "due": int64(1)})
+	if err != nil || got != result {
+		t.Fatal(got, err)
+	}
+	row, err := db.One(s, "SELECT manual_expires_at,manual_registrar,(SELECT count(*) FROM notifications) n FROM domains WHERE id=1")
+	if err != nil || row.Int("manual_expires_at") != 2100000000 || row.String("manual_registrar") != "Private" || row.Int("n") != 1 {
+		t.Fatal(row, err)
+	}
+}

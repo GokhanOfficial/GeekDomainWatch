@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	domainKeys = "id name registrar expires_at remaining_days expiry_source last_checked_at next_check_at fail_count last_error notify_paused custom_domain_days custom_ssl_days effective_domain_days effective_ssl_days notes created_at ssl_targets"
+	domainKeys = "id name registrar manual_expiry manual_registrar expires_at remaining_days expiry_source last_checked_at next_check_at fail_count last_error notify_paused custom_domain_days custom_ssl_days effective_domain_days effective_ssl_days notes created_at ssl_targets"
 	targetKeys = "id host port expires_at remaining_days issuer cert_covers_host chain_trusted last_checked_at fail_count last_error"
 	noticeKeys = "id domain_id domain_name target_id target_host target_port kind channel threshold_days expires_at status attempts last_error created_at sent_at"
 )
@@ -404,5 +404,39 @@ func TestReadsDoNotSchedule(t *testing.T) {
 	v.s.QueryRow("SELECT (SELECT count(*) FROM domains WHERE next_check_at<>12345)+(SELECT count(*) FROM ssl_targets WHERE next_check_at<>12345)+(SELECT count(*) FROM check_logs)").Scan(&n)
 	if n != 0 {
 		t.Fatal("a read changed the schedule")
+	}
+}
+
+func TestManualRegistration(t *testing.T) {
+	v := newEnv(t)
+	v.want(200, "", "user", "PATCH", "/api/v1/me/preferences", `{"timezone":"Europe/Istanbul","locale":"tr"}`)
+	id := v.id(v.want(201, "", "user", "POST", "/api/v1/domains", `{"input":"example.com","monitor_ssl":true}`))
+	path := "/api/v1/domains/" + id
+	v.exec("UPDATE domains SET expiry_source='unpublished',registrar='Public'")
+	v.want(404, "not_found", "other", "PATCH", path, `{"manual_registrar":"Wrong"}`)
+	for _, body := range []string{`{"manual_expiry":"2030-02-29","notes":"changed"}`, `{"manual_expiry":"2001-02-03","manual_registrar":"  "}`, `{"manual_registrar":"a\nb"}`, `{"manual_registrar":"` + strings.Repeat("x", 201) + `"}`} {
+		v.want(400, "invalid_input", "user", "PATCH", path, body)
+	}
+	r := v.want(200, "", "user", "PATCH", path, `{"manual_expiry":"2032-02-29","manual_registrar":" My Registrar "}`)
+	expiry := time.Date(2032, 2, 29, 20, 59, 59, 0, time.UTC).Unix()
+	if r.body["expires_at"] != float64(expiry) || r.body["expiry_source"] != "manual" || r.body["manual_expiry"] != "2032-02-29" || r.body["registrar"] != "My Registrar" || r.body["notes"] != "" {
+		t.Fatal(r.raw)
+	}
+	v.exec("UPDATE domains SET expiry_source='rdap',expires_at=2200000000, registrar='Public 2'")
+	v.exec("INSERT INTO notifications(user_id,domain_id,kind,channel,subject_key,expiry_day,expires_at,threshold_days,status,next_attempt_at,created_at) VALUES('u1',?,'domain','email','d:1','2032-02-29',?,1,'pending',0,1)", id, expiry)
+	r = v.want(200, "", "user", "PATCH", path, `{"manual_registrar":null}`)
+	if r.body["expires_at"] != float64(expiry) || r.body["registrar"] != "Public 2" || r.body["manual_registrar"] != nil {
+		t.Fatal(r.raw)
+	}
+	var n int
+	if err := v.s.QueryRow("SELECT count(*) FROM notifications").Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	r = v.want(200, "", "user", "PATCH", path, `{"manual_expiry":null}`)
+	if r.body["expires_at"] != 2200000000.0 || r.body["expiry_source"] != "rdap" || r.body["manual_expiry"] != nil {
+		t.Fatal(r.raw)
+	}
+	if err := v.s.QueryRow("SELECT count(*) FROM notifications").Scan(&n); err != nil || n != 0 {
+		t.Fatal(n, err)
 	}
 }

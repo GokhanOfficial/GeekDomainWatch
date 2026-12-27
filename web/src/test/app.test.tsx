@@ -66,6 +66,48 @@ describe("session gate", () => {
 });
 
 describe("dashboard", () => {
+  it("shows a known registrar even if the registry withholds expiry", async () => {
+    const { backend } = mockApi();
+    const item = backend.domains()[0]!;
+    Object.assign(item, { expiry_source: "unpublished", expires_at: null, remaining_days: null, registrar: "Registry Test Ltd" });
+    renderApp();
+    await screen.findByText("Bitiş tarihi yayımlanmıyor");
+    await userEvent.click(screen.getByRole("link", { name: item.name }));
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    expect(within(sheet).getByText("Registry Test Ltd")).toBeInTheDocument();
+    expect(within(sheet).getByText("Bitiş tarihi yayımlanmıyor")).toBeInTheDocument();
+    expect(within(sheet).queryByText(/Son kontrol başarısız/)).not.toBeInTheDocument();
+  });
+
+  it("lets the user set and clear manual expiry date and registrar", async () => {
+    const { calls, backend } = mockApi();
+    const item = backend.domains()[0]!;
+    Object.assign(item, { expiry_source: "unpublished", expires_at: null, registrar: "Registry Test Ltd" });
+    window.history.replaceState(null, "", `/domains/${item.id}`);
+    renderApp();
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    await userEvent.click(within(sheet).getByRole("tab", { name: "Kayıt" }));
+    await userEvent.type(within(sheet).getByLabelText("Manuel bitiş tarihi"), "2032-02-29");
+    await userEvent.type(within(sheet).getByLabelText("Manuel registrar"), "My Manual Registrar");
+    await userEvent.click(within(sheet).getByRole("button", { name: "Kaydet" }));
+    await within(sheet).findByText("My Manual Registrar");
+    expect(within(sheet).getByText("Manuel")).toBeInTheDocument();
+    expect(calls.find((call) => call.method === "PATCH")?.body).toEqual({
+      manual_expiry: "2032-02-29",
+      manual_registrar: "My Manual Registrar",
+    });
+
+    const resetButtons = within(sheet).getAllByRole("button", { name: "Otomatiğe dön" });
+    for (const button of resetButtons) await userEvent.click(button);
+    await userEvent.click(within(sheet).getByRole("button", { name: "Kaydet" }));
+    await within(sheet).findByText("Bitiş tarihi yayımlanmıyor");
+    expect(within(sheet).getByText("Registry Test Ltd")).toBeInTheDocument();
+    expect(calls.filter((call) => call.method === "PATCH").at(-1)?.body).toEqual({
+      manual_expiry: null,
+      manual_registrar: null,
+    });
+  });
+
   it("explains unavailable private suffix expiry in the list and details", async () => {
     const { backend } = mockApi();
     const item = backend.domains()[0]!;

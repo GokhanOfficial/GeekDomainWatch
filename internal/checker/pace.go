@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -75,7 +76,8 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 	}
 	g.next = time.Now().Add(2 * time.Second)
 	s, e := c.exchangeHost(ctx, host, q)
-	if e == nil && parseWHOIS(s).Code == "rate_limited" {
+	name, _, _ := strings.Cut(q, "/")
+	if e == nil && parseRecord(s, name).Code == "rate_limited" {
 		g.blocked = time.Now().Add(12 * time.Hour)
 		if c.backoff != nil && c.backoff.SetMeta(key, strconv.FormatInt(g.blocked.Unix(), 10)) != nil {
 			slog.Error("could not persist WHOIS cooldown")

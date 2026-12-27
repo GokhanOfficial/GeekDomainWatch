@@ -66,9 +66,11 @@ export interface Domain {
   id: number;
   name: string;
   registrar: string;
+  manual_expiry: string | null;
+  manual_registrar: string | null;
   expires_at: number | null;
   remaining_days: number | null;
-  expiry_source: "rdap" | "whois" | "psl" | "";
+  expiry_source: "rdap" | "whois" | "psl" | "unpublished" | "manual" | "";
   last_checked_at: number | null;
   next_check_at: number;
   fail_count: number;
@@ -88,7 +90,7 @@ export interface CheckLog {
   target_id: number | null;
   kind: CheckKind;
   status: "ok" | "error";
-  source: "rdap" | "whois" | "psl" | "tls" | "";
+  source: "rdap" | "whois" | "psl" | "unpublished" | "tls" | "";
   expires_at: number | null;
   error_code: CheckErrorCode | "";
   duration_ms: number;
@@ -170,6 +172,8 @@ export interface BulkResult {
 }
 
 export interface UpdateDomainBody {
+  manual_expiry?: string | null;
+  manual_registrar?: string | null;
   notify_paused?: boolean;
   custom_domain_days?: number[] | null;
   custom_ssl_days?: number[] | null;

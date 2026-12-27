@@ -71,6 +71,8 @@ export function makeDomain(patch: Partial<Domain> = {}): Domain {
     id: nextId++,
     name: "example.com",
     registrar: "Example Registrar",
+    manual_expiry: null,
+    manual_registrar: null,
     expires_at: 1_800_000_000,
     remaining_days: 200,
     expiry_source: "rdap",

@@ -31,7 +31,7 @@ func enabled(p db.Row, ch string) bool {
 
 func Plan(s *db.Store, now int64) error {
 	return s.Tx(func(tx *sql.Tx) error {
-		subjects, e := db.Rows(tx, `SELECT d.id domain_id,NULL target_id,d.user_id,d.expires_at,d.custom_domain_days_json custom_days_json,'domain' kind FROM domains d WHERE notify_paused=0 AND expires_at IS NOT NULL
+		subjects, e := db.Rows(tx, `SELECT d.id domain_id,NULL target_id,d.user_id,coalesce(d.manual_expires_at,d.expires_at) expires_at,d.custom_domain_days_json custom_days_json,'domain' kind FROM domains d WHERE notify_paused=0 AND coalesce(d.manual_expires_at,d.expires_at) IS NOT NULL
  UNION ALL SELECT d.id,t.id,d.user_id,t.expires_at,d.custom_ssl_days_json,'ssl' FROM ssl_targets t JOIN domains d ON t.domain_id=d.id WHERE notify_paused=0 AND t.expires_at IS NOT NULL`)
 		if e != nil {
 			return e

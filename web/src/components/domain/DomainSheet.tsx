@@ -16,19 +16,30 @@ import type { Domain, DomainDetail } from "@/types/api";
 import { AlertsTab } from "./AlertsTab";
 import { CheckButton } from "./CheckButton";
 import { HistoryTab } from "./HistoryTab";
+import { RegistrationTab } from "./RegistrationTab";
 import { TargetsTab } from "./TargetsTab";
 
 function Facts({ domain }: { domain: Domain }) {
   const { t } = useI18n();
   const { format } = useMe();
   const privateSuffix = domain.expiry_source === "psl";
+  const withheld = domain.expiry_source === "unpublished";
+  const manual = domain.expiry_source === "manual";
+  const missingExpiry = privateSuffix ? t.table.untrackedExpiry : withheld ? t.checkErrors.no_expiry : t.common.unknown;
+  const sourceLabel = manual
+    ? t.table.manual
+    : withheld
+      ? t.table.registry
+      : domain.expiry_source
+        ? domain.expiry_source.toUpperCase()
+        : t.common.unknown;
   const facts = [
     {
       label: t.detail.expiry,
-      value: privateSuffix ? t.table.untrackedExpiry : domain.expires_at === null ? t.common.unknown : format.date(domain.expires_at),
+      value: domain.expires_at === null ? missingExpiry : format.date(domain.expires_at),
     },
-    { label: t.detail.registrar, value: privateSuffix ? "—" : domain.registrar || t.common.unknown },
-    { label: t.detail.source, value: domain.expiry_source ? domain.expiry_source.toUpperCase() : t.common.unknown },
+    { label: t.detail.registrar, value: domain.registrar || (privateSuffix ? "—" : t.common.unknown) },
+    { label: t.detail.source, value: sourceLabel },
     {
       label: t.detail.lastCheck,
       value: domain.last_checked_at === null ? t.common.never : format.relative(domain.last_checked_at),
@@ -103,6 +114,7 @@ function SheetBody({
             {t.detail.tabs.ssl}
             <Badge>{domain.ssl_targets.length}</Badge>
           </TabsTrigger>
+          <TabsTrigger value="registration">{t.detail.tabs.registration}</TabsTrigger>
           <TabsTrigger value="alerts">{t.detail.tabs.alerts}</TabsTrigger>
           <TabsTrigger value="history">
             {t.detail.tabs.history}
@@ -112,6 +124,12 @@ function SheetBody({
         <div className="min-h-0 flex-1 overflow-y-auto">
           <TabsContent value="ssl">
             <TargetsTab domain={domain} />
+          </TabsContent>
+          <TabsContent value="registration">
+            <RegistrationTab
+              key={JSON.stringify([domain.manual_expiry, domain.manual_registrar])}
+              domain={domain}
+            />
           </TabsContent>
           <TabsContent value="alerts">
             {/* Remount on saved changes so the form starts from server values. */}
@@ -141,6 +159,7 @@ function SheetBody({
 
 function ExpiryBadge({ domain }: { domain: Domain }) {
   const { t } = useI18n();
+  if (domain.expiry_source === "unpublished") return <Badge>{t.table.withheld}</Badge>;
   if (domain.expiry_source === "psl") return <Badge>{t.table.privateSuffix}</Badge>;
   if (domain.remaining_days === null) {
     return <Badge>{isAwaitingFirstCheck(domain) ? t.table.pending : t.common.unknown}</Badge>;

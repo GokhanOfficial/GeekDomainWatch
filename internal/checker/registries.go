@@ -1,0 +1,277 @@
+package checker
+
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	"github.com/GokhanOfficial/GeekDomainWatch/internal/domain"
+)
+
+// SourceUnpublished marks a confirmed registration whose registry withholds
+// the expiry date by policy.
+const SourceUnpublished = "unpublished"
+
+// directRDAP lists registries that run RDAP without being in the IANA
+// bootstrap file while refusing port 43, so their RDAP answer is final.
+func directRDAP() map[string]string {
+	return map[string]string{
+		"ch": "https://rdap.nic.ch/domain",
+		"li": "https://rdap.nic.li/domain",
+	}
+}
+
+type record43 struct {
+	body      string
+	fields    map[string]string
+	registrar string
+}
+
+func dated(r record43) bool {
+	for _, k := range []string{"created", "creation date", "registered", "registered on", "record created"} {
+		if r.fields[k] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func sponsored(r record43) bool { return r.registrar != "" || dated(r) }
+
+func equals(key, value string) func(record43) bool {
+	return func(r record43) bool { return strings.EqualFold(r.fields[key], value) }
+}
+
+// withheld lists the registries that do not publish expiry dates, each with
+// the evidence that proves a WHOIS reply describes a live registration. Never
+// add a registry only because a parser failed to find its date.
+//
+// .es is absent on purpose: port 43 is open to approved addresses only, so a
+// refused or empty reply says nothing about the domain.
+var withheld = map[string]func(record43) bool{
+	"ae": sponsored,
+	"at": sponsored,
+	"au": sponsored,
+	"be": sponsored,
+	"bg": func(r record43) bool {
+		return strings.HasPrefix(strings.ToLower(r.fields["registration status"]), "busy")
+	},
+	"ch": sponsored,
+	"de": equals("status", "connect"),
+	"eu": sponsored,
+	"gg": untilCancelled,
+	"hu": dated,
+	// .ir publishes the date unless the holder opted out.
+	"ir": func(r record43) bool {
+		return strings.Contains(strings.ToLower(r.fields["remarks"]), "hidden by the domain holder")
+	},
+	"je": untilCancelled,
+	"li": sponsored,
+	"lu": sponsored,
+	"lv": equals("status", "active"),
+	"nl": sponsored,
+	"no": sponsored,
+	"nz": sponsored,
+	"pe": sponsored,
+	"ro": sponsored,
+	"sa": func(r record43) bool { return r.fields["registrant name"] != "" && r.fields["name server"] != "" },
+}
+
+func untilCancelled(r record43) bool {
+	return strings.Contains(strings.ToLower(r.body), "registered until cancelled")
+}
+
+func tld(d string) string { return d[strings.LastIndexByte(d, '.')+1:] }
+
+func sameName(raw, d string) bool {
+	h, e := domain.Host(raw)
+	return e == nil && h == d
+}
+
+// describes reports whether a reply is a record of d itself and does not mark
+// it as available, reserved or on its way out.
+func (r record43) describes(d string) bool {
+	named := false
+	for _, k := range []string{"domain", "domain name", "domainname"} {
+		for _, v := range strings.Fields(r.fields[k]) {
+			named = named || sameName(v, d)
+		}
+	}
+	if !named && !sameName(section(r.body, "domain", ""), d) {
+		return false
+	}
+	for _, line := range strings.Split(r.body, "\n") {
+		k, v, _ := strings.Cut(line, ":")
+		switch label(k) {
+		case "status", "domain status", "registration status", "domain state", "domaintype", "state":
+			if inactive(v) {
+				return false
+			}
+		case "reserved", "available":
+			return false
+		}
+	}
+	return true
+}
+
+func inactive(status string) bool {
+	s := strings.ToLower(strings.Join(strings.Fields(status), ""))
+	if strings.HasPrefix(s, "notavailable") {
+		return false
+	}
+	for _, v := range []string{"available", "free", "reserved", "blocked", "quarantine", "withdrawn", "redemption", "pendingdelete", "invalid", "notregistered"} {
+		if strings.Contains(s, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func label(k string) string {
+	return strings.Join(strings.Fields(strings.Trim(strings.ToLower(k), " .\t\r*")), " ")
+}
+
+// section reads a value from the block below a header such as "Registrar:" or
+// "[Registrar]". An empty key selects the first line of the block. The block
+// ends at a blank line or at the next header, so contacts never leak into it.
+func section(s, header, key string) string {
+	inside := false
+	for _, line := range strings.Split(s, "\n") {
+		trimmed := strings.TrimSpace(line)
+		k, v, colon := strings.Cut(trimmed, ":")
+		if !inside {
+			inside = label(strings.Trim(k, "[]")) == header && (key != "" || strings.TrimSpace(v) == "")
+			continue
+		}
+		if trimmed == "" || trimmed[0] == '[' || strings.HasSuffix(trimmed, ":") {
+			inside = false
+			continue
+		}
+		if key == "" {
+			return trimmed
+		}
+		if !colon && line[0] != ' ' && line[0] != '\t' {
+			inside = false
+			continue
+		}
+		if v = strings.TrimSpace(v); label(k) == key && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// registrarKey names the field that holds the registrar inside its section.
+var registrarKey = map[string]string{
+	"be": "name", "ee": "name", "eu": "name", "lv": "name", "sk": "name",
+	"it": "organization",
+	"gg": "", "je": "", "nl": "", "pl": "", "uk": "",
+}
+
+var registrarSuffix = regexp.MustCompile(`(?i)\s*(\(\s*https?://[^)]*\)|\[Tag = [^\]]*\])$`)
+
+func registrarName(s, d string, f map[string]string) string {
+	name := ""
+	if key, ok := registrarKey[tld(d)]; ok {
+		name = section(s, "registrar", key)
+	}
+	for _, k := range []string{"registrar", "registrar name", "sponsoring registrar", "registrar-name", "current registrar", "registration service provider", "authorized agency"} {
+		if name == "" {
+			name = f[k]
+		}
+	}
+	if name == "" {
+		name = trabisRegistrar(s)
+	}
+	return registrarSuffix.ReplaceAllString(name, "")
+}
+
+var (
+	jprsState = regexp.MustCompile(`^(?:Connected|Registered) \((\d{4}/\d{2}/\d{2})\)$`)
+	twExpiry  = regexp.MustCompile(`(?mi)^\s*Record expires on (\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?)\s*(\(UTC\+8\))?`)
+)
+
+// registryDate covers dates that are only unambiguous for a known registry.
+func registryDate(s, d string, f map[string]string) (time.Time, bool) {
+	parse := func(layout, v string) (time.Time, bool) {
+		dt, e := time.Parse(layout, strings.TrimSpace(v))
+		return dt, e == nil
+	}
+	switch tld(d) {
+	case "jp":
+		// Organizational names carry their expiry in the state.
+		if m := jprsState.FindStringSubmatch(f["state"]); m != nil {
+			return parse("2006/01/02", m[1])
+		}
+	case "hk":
+		return parse("02-01-2006", f["expiry date"])
+	case "il":
+		return parse("02-01-2006", f["validity"])
+	case "pt":
+		return parse("02/01/2006 15:04:05", f["expiration date"])
+	case "cl":
+		v := f["expiration date"]
+		for zone, offset := range map[string]string{" CLST": " -0300", " CLT": " -0400"} {
+			if t, ok := strings.CutSuffix(v, zone); ok {
+				return parse("2006-01-02 15:04:05 -0700", t+offset)
+			}
+		}
+	case "tw":
+		if m := twExpiry.FindStringSubmatch(s); m != nil {
+			if m[2] != "" {
+				return parse("2006-01-02 15:04:05 -0700", m[1]+" +0800")
+			}
+			return date(m[1])
+		}
+	}
+	return time.Time{}, false
+}
+
+var expiryKeys = []string{"registry expiry date", "registrar registration expiration date", "expiration date", "expiry date", "expires on", "paid-till", "expires", "expiration time", "expire date", "expire-date", "domain expiration date", "expiry", "expiration", "valid until", "renewal date", "free-date", "expire", "exp date"}
+
+// parseRecord interprets a WHOIS reply to a query for d. Registry specific
+// formats and policies apply only to names below that registry.
+func parseRecord(s, d string) Result {
+	f := fields(s)
+	r := Result{Registrar: registrarName(s, d, f), Code: "no_expiry"}
+	dt, ok := registryDate(s, d, f)
+	for _, k := range expiryKeys {
+		if ok {
+			break
+		}
+		dt, ok = date(f[k])
+	}
+	if ok {
+		r.Expiry = dt.Unix()
+		r.Code = ""
+		return r
+	}
+	// A policy footer mentioning rate limits or missing names does not
+	// invalidate a complete record.
+	rec := record43{s, f, r.Registrar}
+	if rec.describes(d) {
+		if confirm := withheld[tld(d)]; confirm != nil && confirm(rec) {
+			return Result{Source: SourceUnpublished, Registrar: r.Registrar}
+		}
+		if sponsored(rec) {
+			return r
+		}
+	}
+	text := strings.Join(strings.Fields(strings.ToLower(s)), " ")
+	has := func(phrases ...string) bool {
+		return slices.ContainsFunc(phrases, func(v string) bool { return strings.Contains(text, v) })
+	}
+	switch {
+	case has("requests of this client are not permitted", "ip address used to perform the query is not authorised", "ip address used to perform the query is not authorized", "access denied"):
+		return Result{Code: "other"}
+	case has("limit exceeded", "query rate", "too many requests", "try again later", "rate limit"):
+		return Result{Code: "rate_limited"}
+	case has("no match", "not found", "no entries found", "no data found", "no object found", "domain available", "status: free",
+		"status: available", "nothing found", "no data was found", "no such domain", "object_not_found", "has not been registered",
+		"domain is not registered", "is available for registration", "no information was found matching", "no information available about domain name"),
+		d != "" && has(d+" is free"):
+		r.Code = "not_found"
+	}
+	return r
+}

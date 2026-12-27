@@ -18,6 +18,9 @@ import (
 //go:embed 0001_init.sql
 var initial string
 
+//go:embed 0002_registration.sql
+var registration string
+
 type Store struct{ *sql.DB }
 type Queryer interface {
 	Query(string, ...any) (*sql.Rows, error)
@@ -45,29 +48,45 @@ func Open(path string) (*Store, error) {
 		if e := tx.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 			return e
 		}
-		if v > 1 {
+		if v > 2 {
 			return errors.New("unsupported schema")
 		}
 		if v == 0 {
 			if _, e := tx.Exec(initial); e != nil {
 				return e
 			}
-			if _, e := tx.Exec("PRAGMA user_version=1"); e != nil {
+		}
+		if v < 2 {
+			if _, e := tx.Exec(registration); e != nil {
+				return e
+			}
+			if _, e := tx.Exec("PRAGMA user_version=2"); e != nil {
 				return e
 			}
 		}
 		// Refresh legacy results once through the normal worker. Keep the
-		// schema version compatible and leave rate limits and SSL jobs intact.
+		// rate limits and SSL jobs intact.
 		res, e := tx.Exec("INSERT OR IGNORE INTO meta VALUES('psl_trabis_refresh', '1')")
+		if e != nil {
+			return e
+		}
+		if n, e := res.RowsAffected(); e != nil {
+			return e
+		} else if n > 0 {
+			if _, e = tx.Exec(`UPDATE domains SET next_check_at=0
+				WHERE (last_error='no_expiry' AND expiry_source='')
+				   OR (last_error='' AND expiry_source='whois' AND registrar='' AND name LIKE '%.tr')`); e != nil {
+				return e
+			}
+		}
+		res, e = tx.Exec("INSERT OR IGNORE INTO meta VALUES('registry_v2_refresh', '1')")
 		if e != nil {
 			return e
 		}
 		if n, e := res.RowsAffected(); e != nil || n == 0 {
 			return e
 		}
-		_, e = tx.Exec(`UPDATE domains SET next_check_at=0
-			WHERE (last_error='no_expiry' AND expiry_source='')
-			   OR (last_error='' AND expiry_source='whois' AND registrar='' AND name LIKE '%.tr')`)
+		_, e = tx.Exec(`UPDATE domains SET next_check_at=0 WHERE last_error='no_expiry' AND expiry_source=''`)
 		return e
 	})
 	if e != nil {

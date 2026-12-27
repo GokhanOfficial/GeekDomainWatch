@@ -54,12 +54,14 @@ export function HistoryTab({ domain, loading = false }: { domain: DomainDetail; 
                 <Td>
                   <span className="block text-xs font-medium break-all">{subject(log)}</span>
                   <span className="text-2xs text-muted-foreground">
-                    {(log.source || (log.kind === "ssl" ? "tls" : "rdap")).toUpperCase()}
+                    {log.source === "unpublished" ? t.table.registry : (log.source || (log.kind === "ssl" ? "tls" : "rdap")).toUpperCase()}
                   </span>
                 </Td>
                 <Td>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                    {log.source === "psl" ? (
+                    {log.source === "unpublished" ? (
+                      <Badge>{t.checkErrors.no_expiry}</Badge>
+                    ) : log.source === "psl" ? (
                       <Badge>{t.table.untrackedExpiry}</Badge>
                     ) : (
                       <Badge tone={log.status === "ok" ? "ok" : "warn"}>

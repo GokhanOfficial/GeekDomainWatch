@@ -110,6 +110,8 @@ Request: `{"confirm":"DELETE"}`. The next `GET /me` must create a fresh, empty p
   "id": 12,
   "name": "example.com",
   "registrar": "Example Registrar",
+  "manual_expiry": null,
+  "manual_registrar": null,
   "expires_at": 1830000000,
   "remaining_days": 86,
   "expiry_source": "rdap",
@@ -142,7 +144,8 @@ Request: `{"confirm":"DELETE"}`. The next `GET /me` must create a fresh, empty p
 }
 ```
 
-- `expiry_source`: `rdap`, `whois`, `psl` or `""`. For private suffixes without a supported expiry lookup, `psl` carries a null expiry and no error. SSL targets remain independent.
+- `expiry_source`: `rdap`, `whois`, `psl`, `unpublished`, `manual` or `""`. `psl` marks private suffixes without a supported expiry lookup; `unpublished` marks registries that confirm registration without publishing an expiry date; `manual` marks a user-supplied expiry date (`manual_expiry` in `YYYY-MM-DD`). Both `psl` and `unpublished` carry a null expiry and no error. SSL targets remain independent.
+- `manual_expiry` (`"YYYY-MM-DD"` or `null`) and `manual_registrar` (`string` or `null`) are per-user overrides. When set, they override `expires_at`/`remaining_days`/`expiry_source` and `registrar` respectively and never affect other users or the shared registry cache.
 - `last_error`: `""` or one of `not_found`, `no_expiry`, `rate_limited`, `timeout`, `network`, `parse`, `tls`, `blocked`, `other`.
 - `last_checked_at` **must change after every finished check, including a failed one**, on the domain and on each target.
   The UI detects the end of a check this way.
@@ -156,7 +159,7 @@ Request: `{"confirm":"DELETE"}`. The next `GET /me` must create a fresh, empty p
 | `POST /domains` | `{"input":"https://app.example.com","monitor_ssl":true,"ssl_port":443,"notes":""}` | 201, Domain |
 | `POST /domains/bulk` | `{"inputs":["example.com"],"monitor_ssl":true,"ssl_port":443}` | 200, results |
 | `GET /domains/{id}` | – | 200, Domain + `check_logs` + `notifications` |
-| `PATCH /domains/{id}` | any of `notify_paused`, `custom_domain_days`, `custom_ssl_days`, `notes` | 200, Domain |
+| `PATCH /domains/{id}` | any of `manual_expiry`, `manual_registrar`, `notify_paused`, `custom_domain_days`, `custom_ssl_days`, `notes` | 200, Domain |
 | `DELETE /domains/{id}` | – | 204 |
 | `POST /domains/{id}/check` | – | 202 `{"status":"queued"}` |
 | `POST /domains/{id}/targets` | `{"host":"api.example.com","port":443}` | 201, SSL target |

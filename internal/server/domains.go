@@ -2,12 +2,14 @@ package server
 
 import (
 	"cmp"
+	"database/sql"
 	"errors"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/GokhanOfficial/GeekDomainWatch/internal/db"
@@ -39,6 +41,8 @@ type targetView struct {
 }
 
 type domainView struct {
+	ManualExpiry        *string      `json:"manual_expiry"`
+	ManualRegistrar     any          `json:"manual_registrar"`
 	ID                  int64        `json:"id"`
 	Name                string       `json:"name"`
 	Registrar           string       `json:"registrar"`
@@ -77,6 +81,14 @@ func viewTarget(t db.Row, now int64) targetView {
 	}
 }
 
+func profileZone(profile db.Row) *time.Location {
+	loc, err := time.LoadLocation(profile.String("timezone"))
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
 func viewDomain(d db.Row, targets []db.Row, profile db.Row, now int64) domainView {
 	v := domainView{
 		ID: d.Int("id"), Name: d.String("name"), Registrar: d.String("registrar"),
@@ -85,6 +97,14 @@ func viewDomain(d db.Row, targets []db.Row, profile db.Row, now int64) domainVie
 		FailCount: d.Int("fail_count"), LastError: d.String("last_error"), NotifyPaused: d.Bool("notify_paused"),
 		CustomDomainDays: d.Days("custom_domain_days"), CustomSSLDays: d.Days("custom_ssl_days"),
 		Notes: d.String("notes"), CreatedAt: d.Int("created_at"), Targets: []targetView{},
+	}
+	if stamp, ok := d["manual_expires_at"].(int64); ok {
+		date := time.Unix(stamp, 0).In(profileZone(profile)).Format(time.DateOnly)
+		v.ManualExpiry = &date
+		v.ExpiresAt, v.RemainingDays, v.ExpirySource = stamp, remaining(stamp, now), "manual"
+	}
+	if name, ok := d["manual_registrar"].(string); ok {
+		v.ManualRegistrar, v.Registrar = name, name
 	}
 	// Zero marks a queued check, which is due now.
 	if v.NextCheckAt == 0 {
@@ -392,10 +412,12 @@ func (a *api) updateDomain(w http.ResponseWriter, r *http.Request, c *caller) {
 		return
 	}
 	var in struct {
-		Paused     opt[bool]   `json:"notify_paused"`
-		DomainDays opt[[]int]  `json:"custom_domain_days"`
-		SSLDays    opt[[]int]  `json:"custom_ssl_days"`
-		Notes      opt[string] `json:"notes"`
+		ManualExpiry    opt[string] `json:"manual_expiry"`
+		ManualRegistrar opt[string] `json:"manual_registrar"`
+		Paused          opt[bool]   `json:"notify_paused"`
+		DomainDays      opt[[]int]  `json:"custom_domain_days"`
+		SSLDays         opt[[]int]  `json:"custom_ssl_days"`
+		Notes           opt[string] `json:"notes"`
 	}
 	if !decode(w, r, &in) {
 		return
@@ -409,6 +431,24 @@ func (a *api) updateDomain(w http.ResponseWriter, r *http.Request, c *caller) {
 	if in.Paused.Null || in.Notes.Null || utf8.RuneCountInString(in.Notes.V) > 500 {
 		invalid(w, "Invalid notes or pause flag")
 		return
+	}
+	var expiry, registrar any
+	if in.ManualExpiry.Set && !in.ManualExpiry.Null {
+		date, err := time.ParseInLocation(time.DateOnly, in.ManualExpiry.V, profileZone(c.profile))
+		if err != nil || date.Year() < 1970 || date.Format(time.DateOnly) != in.ManualExpiry.V {
+			invalid(w, "Invalid expiry date")
+			return
+		}
+		// Calendar day in the account's timezone, including DST transitions.
+		expiry = date.AddDate(0, 0, 1).Add(-time.Second).Unix()
+	}
+	if in.ManualRegistrar.Set && !in.ManualRegistrar.Null {
+		name := strings.TrimSpace(in.ManualRegistrar.V)
+		if name == "" || utf8.RuneCountInString(name) > 200 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+			invalid(w, "Invalid registrar")
+			return
+		}
+		registrar = name
 	}
 	days := map[string]opt[[]int]{"domain": in.DomainDays, "ssl": in.SSLDays}
 	for _, v := range days {
@@ -428,6 +468,29 @@ func (a *api) updateDomain(w http.ResponseWriter, r *http.Request, c *caller) {
 			value = v.V
 		}
 		if e = a.Store.SetDays(c.id, id, kind, value); e != nil {
+			storeError(w, r, e)
+			return
+		}
+	}
+	if in.ManualExpiry.Set || in.ManualRegistrar.Set {
+		e = a.Store.Tx(func(tx *sql.Tx) error {
+			if in.ManualExpiry.Set {
+				if _, err := tx.Exec("UPDATE domains SET manual_expires_at=? WHERE id=? AND user_id=?", expiry, id, c.id); err != nil {
+					return err
+				}
+				// Changing the effective date invalidates only pending domain reminders.
+				if _, err := tx.Exec(`DELETE FROM notifications WHERE domain_id=? AND user_id=? AND kind='domain' AND status='pending'
+					AND expires_at IS NOT (SELECT coalesce(manual_expires_at,expires_at) FROM domains WHERE id=? AND user_id=?)`, id, c.id, id, c.id); err != nil {
+					return err
+				}
+			}
+			if in.ManualRegistrar.Set {
+				_, err := tx.Exec("UPDATE domains SET manual_registrar=? WHERE id=? AND user_id=?", registrar, id, c.id)
+				return err
+			}
+			return nil
+		})
+		if e != nil {
 			storeError(w, r, e)
 			return
 		}

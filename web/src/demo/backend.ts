@@ -138,6 +138,8 @@ export function createDemoBackend({ admin = true, empty = false, checkDelay = 25
       id: id(),
       name,
       registrar: "Example Registrar Ltd.",
+      manual_expiry: null,
+      manual_registrar: null,
       expires_at: expires,
       expiry_source: "rdap",
       last_checked_at: checked,
@@ -244,9 +246,16 @@ export function createDemoBackend({ admin = true, empty = false, checkDelay = 25
 
   function view(item: StoredDomain): Domain {
     const { logs: _logs, ...rest } = item;
+    const manualStamp = item.manual_expiry ? Math.floor(Date.parse(`${item.manual_expiry}T23:59:59Z`) / 1000) : null;
+    const expiresAt = manualStamp ?? item.expires_at;
+    const expirySource = manualStamp !== null ? "manual" : item.expiry_source;
+    const registrar = item.manual_registrar ?? item.registrar;
     return {
       ...rest,
-      remaining_days: remaining(item.expires_at),
+      registrar,
+      expires_at: expiresAt,
+      expiry_source: expirySource,
+      remaining_days: remaining(expiresAt),
       effective_domain_days: item.custom_domain_days ?? settings.default_domain_days,
       effective_ssl_days: item.custom_ssl_days ?? settings.default_ssl_days,
       ssl_targets: item.ssl_targets.map((entry) => ({ ...entry, remaining_days: remaining(entry.expires_at) })),
@@ -429,6 +438,26 @@ export function createDemoBackend({ admin = true, empty = false, checkDelay = 25
         const item = find(params[0]);
         for (const key of ["custom_domain_days", "custom_ssl_days"] as const) {
           if (key in body) item[key] = body[key] === null ? null : validDays(body[key]);
+        }
+        if ("manual_expiry" in body) {
+          if (body.manual_expiry === null) {
+            item.manual_expiry = null;
+          } else {
+            const raw = String(body.manual_expiry);
+            if (!/^\d{4}-\d{2}-\d{2}$/.test(raw) || Number.isNaN(Date.parse(`${raw}T00:00:00Z`))) {
+              throw new Failure(400, "invalid_input");
+            }
+            item.manual_expiry = raw;
+          }
+        }
+        if ("manual_registrar" in body) {
+          if (body.manual_registrar === null) {
+            item.manual_registrar = null;
+          } else {
+            const name = String(body.manual_registrar).trim();
+            if (!name || name.length > 200) throw new Failure(400, "invalid_input");
+            item.manual_registrar = name;
+          }
         }
         if ("notify_paused" in body) item.notify_paused = Boolean(body.notify_paused);
         if ("notes" in body) item.notes = String(body.notes);

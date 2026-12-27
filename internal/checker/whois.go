@@ -2,6 +2,7 @@ package checker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -40,7 +41,7 @@ func fields(s string) map[string]string {
 		// Support bracketed WHOIS fields like JPRS "[Expires on] 2027/05/31"
 		if strings.HasPrefix(trimmed, "[") {
 			if end := strings.IndexByte(trimmed, ']'); end > 1 {
-				k := strings.Trim(strings.ToLower(trimmed[1:end]), " .\t*")
+				k := label(trimmed[1:end])
 				v := strings.TrimSpace(strings.TrimPrefix(trimmed[end+1:], ":"))
 				if k != "" && v != "" && out[k] == "" {
 					out[k] = v
@@ -52,7 +53,7 @@ func fields(s string) map[string]string {
 		if !ok {
 			continue
 		}
-		k = strings.Trim(strings.ToLower(k), " .\t*")
+		k = label(k)
 		if out[k] == "" {
 			out[k] = strings.TrimSpace(v)
 		}
@@ -83,7 +84,7 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 	}
 	h := referral(s, "whois", "refer")
 	if h == "" {
-		return "", errLimit
+		return "", errNoWHOIS
 	}
 	c.mu.Lock()
 	c.servers[tld] = record{h, time.Now().Add(24 * time.Hour)}
@@ -91,9 +92,17 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 	return h, nil
 }
 
-// specialWHOIS maps well-known second-level registries whose parent TLD WHOIS
-// does not serve them (CentralNic second-level zones with real expiry dates).
+// specialWHOIS maps second-level registries whose parent TLD WHOIS does not
+// serve them: CentralNic zones with real expiry dates and .za, for which IANA
+// lists no WHOIS server at all.
 var specialWHOIS = map[string]string{
+	"co.za":   "coza-whois.registry.net.za",
+	"net.za":  "net-whois.registry.net.za",
+	"org.za":  "org-whois.registry.net.za",
+	"web.za":  "web-whois.registry.net.za",
+	"ae.org":  "whois.centralnic.com",
+	"com.de":  "whois.centralnic.com",
+	"com.se":  "whois.centralnic.com",
 	"uk.com":  "whois.centralnic.com",
 	"us.com":  "whois.centralnic.com",
 	"eu.com":  "whois.centralnic.com",
@@ -119,8 +128,13 @@ var specialWHOIS = map[string]string{
 	"uy.com":  "whois.centralnic.com",
 }
 
+func zoneWHOIS(d string) string {
+	_, zone, _ := strings.Cut(d, ".")
+	return specialWHOIS[zone]
+}
+
 func isNoExpiryPrivateZone(d string) bool {
-	if dot := strings.IndexByte(d, '.'); dot >= 0 && specialWHOIS[d[dot+1:]] != "" {
+	if zoneWHOIS(d) != "" {
 		return false
 	}
 	_, icann := publicsuffix.PublicSuffix(d)
@@ -128,19 +142,22 @@ func isNoExpiryPrivateZone(d string) bool {
 }
 
 func (c *Checker) whois(ctx context.Context, d string) Result {
-	var host string
+	r, _ := c.registryWHOIS(ctx, d)
+	return r
+}
+
+// registryWHOIS also reports whether the TLD has a WHOIS service at all.
+func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 	var e error
-	if dot := strings.IndexByte(d, '.'); dot >= 0 {
-		host = specialWHOIS[d[dot+1:]]
-	}
+	host := zoneWHOIS(d)
 	if host == "" {
 		// The parent registry cannot report expiry for these private suffixes.
 		if isNoExpiryPrivateZone(d) {
-			return Result{Source: SourcePSL}
+			return Result{Source: SourcePSL}, true
 		}
-		host, e = c.registry(ctx, d[strings.LastIndexByte(d, '.')+1:])
+		host, e = c.registry(ctx, tld(d))
 		if e != nil {
-			return Result{Code: classify(e, "network")}
+			return Result{Code: classify(e, "network")}, !errors.Is(e, errNoWHOIS)
 		}
 	}
 	q := d
@@ -149,25 +166,25 @@ func (c *Checker) whois(ctx context.Context, d string) Result {
 	}
 	s, e := c.query(ctx, host, q)
 	if e != nil {
-		return Result{Code: classify(e, "network")}
+		return Result{Code: classify(e, "network")}, true
 	}
-	r := parseWHOIS(s)
+	r := parseRecord(s, d)
 	if r.Code != "no_expiry" {
-		return r
+		return r, true
 	}
 	next := referral(s, "registrar whois server", "whois server", "refer")
 	if next == "" || next == host {
-		return r
+		return r, true
 	}
 	s, e = c.query(ctx, next, d)
 	if e != nil {
-		return Result{Code: classify(e, "network")}
+		return Result{Code: classify(e, "network"), Registrar: r.Registrar}, true
 	}
-	final := parseWHOIS(s)
+	final := parseRecord(s, d)
 	if final.Registrar == "" {
 		final.Registrar = r.Registrar
 	}
-	return final
+	return final, true
 }
 
 // trabisRegistrar reads the organization from the "** Registrar:" section of
@@ -192,41 +209,16 @@ func trabisRegistrar(s string) string {
 	return ""
 }
 
-func parseWHOIS(s string) Result {
-	lower := strings.ToLower(s)
-	f := fields(s)
-	r := Result{Registrar: f["registrar"], Code: "no_expiry"}
-	if r.Registrar == "" {
-		r.Registrar = trabisRegistrar(s)
-	}
-	for _, k := range []string{"registry expiry date", "registrar registration expiration date", "expiration date", "expiry date", "expires on", "paid-till", "expires", "expiration time", "expire date", "expire-date", "domain expiration date", "expiry", "expiration", "valid until", "renewal date", "free-date", "expire"} {
-		if dt, ok := date(f[k]); ok {
-			r.Expiry = dt.Unix()
-			r.Code = ""
-			return r
-		}
-	}
-	// A policy footer mentioning rate limits does not invalidate a complete record.
-	for _, v := range []string{"limit exceeded", "query rate", "too many requests", "try again later", "rate limit"} {
-		if strings.Contains(lower, v) {
-			return Result{Code: "rate_limited"}
-		}
-	}
-	for _, v := range []string{"no match", "not found", "no entries found", "no data found", "no object found", "domain available", "status: free"} {
-		if strings.Contains(lower, v) {
-			r.Code = "not_found"
-			break
-		}
-	}
-	return r
-}
+func parseWHOIS(s string) Result { return parseRecord(s, "") }
 
 func date(v string) (time.Time, bool) {
 	v = strings.Trim(strings.TrimSpace(v), " .")
 	if v == "" {
 		return time.Time{}, false
 	}
-	v = strings.TrimSpace(strings.TrimSuffix(strings.TrimSuffix(v, " UTC"), " GMT"))
+	for _, zone := range []string{" UTC", " GMT", " (GMT+0:00)"} {
+		v = strings.TrimSpace(strings.TrimSuffix(v, zone))
+	}
 	for _, layout := range []string{
 		time.RFC3339,
 		"2006-01-02T15:04:05-0700",
@@ -248,6 +240,9 @@ func date(v string) (time.Time, bool) {
 		"2006/01/02",
 		"02 Jan 2006",
 		"20060102",
+		"2006. 01. 02",
+		"January 2 2006",
+		"2006-01-02 15:04:05-07",
 		time.RFC1123,
 	} {
 		if dt, e := time.Parse(layout, v); e == nil {

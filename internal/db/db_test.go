@@ -16,7 +16,7 @@ func TestStorage(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
-	for k, w := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "5000", "synchronous": "1", "user_version": "1"} {
+	for k, w := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "5000", "synchronous": "1", "user_version": "2"} {
 		var v string
 		if e := s.QueryRow("pragma " + k).Scan(&v); e != nil || v != w {
 			t.Fatal(k, v, e)

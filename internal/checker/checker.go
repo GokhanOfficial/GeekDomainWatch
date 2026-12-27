@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -40,6 +42,7 @@ type Checker struct {
 	clean     time.Time
 	discovery singleflight.Group
 	base      string
+	direct    map[string]string
 	client    *http.Client
 	dial      ssrf.DialFunc
 	roots     *x509.CertPool
@@ -49,7 +52,7 @@ type Checker struct {
 }
 
 func New() *Checker {
-	c := &Checker{base: "https://rdap.org/domain", client: ssrf.Client(), dial: ssrf.DialContext, servers: map[string]record{}}
+	c := &Checker{base: "https://rdap.org/domain", direct: directRDAP(), client: ssrf.Client(), dial: ssrf.DialContext, servers: map[string]record{}}
 	c.query = c.lookup
 	return c
 }
@@ -63,13 +66,16 @@ func classify(e error, def string) string {
 		return "blocked"
 	case errors.As(e, &n) && n.Timeout():
 		return "timeout"
-	case errors.Is(e, errLimit):
+	case errors.Is(e, errLimit), errors.Is(e, errNoWHOIS):
 		return "parse"
 	}
 	return def
 }
 
-var errLimit = errors.New("response too large")
+var (
+	errLimit   = errors.New("response too large")
+	errNoWHOIS = errors.New("registry has no WHOIS service")
+)
 
 func read(r io.Reader, limit int64) ([]byte, error) {
 	b, e := io.ReadAll(io.LimitReader(r, limit+1))
@@ -86,88 +92,187 @@ func (c *Checker) Domain(ctx context.Context, d string) Result {
 	if isNoExpiryPrivateZone(d) {
 		return Result{Source: SourcePSL}
 	}
-	r := c.rdap(ctx, d)
-	if r.Expiry != 0 {
+	r, answer := c.rdap(ctx, d)
+	if r.Code == "" || c.direct[tld(d)] != "" {
 		return r
 	}
-	w := c.whois(ctx, d)
-	w.Source = "whois"
-	if w.Code != "" && r.Code == "rate_limited" && (w.Code == "network" || w.Code == "timeout" || w.Code == "parse") {
+	w, served := c.registryWHOIS(ctx, d)
+	if w.Source == "" {
+		w.Source = "whois"
+	}
+	if w.Registrar == "" && w.Code != "not_found" {
+		w.Registrar = r.Registrar
+	}
+	unreachable := !served || w.Code == "network" || w.Code == "timeout"
+	switch {
+	case answer == rdapRegistered && (!served || w.Code == "not_found"):
+		return r
+	case answer == rdapAbsent && unreachable:
+		return r
+	case !served && r.Code != "not_found":
+		return r
+	case r.Code == "rate_limited" && (unreachable || w.Code == "parse"):
 		return r
 	}
 	return w
 }
 
-func (c *Checker) rdap(ctx context.Context, d string) Result {
+// rdapAnswer tells what an RDAP reply proves beyond its Result.
+type rdapAnswer int
+
+const (
+	rdapInconclusive rdapAnswer = iota
+	rdapRegistered
+	rdapAbsent // the registry itself, not the bootstrap service, said 404
+)
+
+type rdapEntity struct {
+	Roles      []string
+	VcardArray []json.RawMessage
+	Card       json.RawMessage `json:"jscontact_card"`
+	Handle     string
+}
+
+// name prefers a display name, then an organization, then the handle.
+func (e rdapEntity) name() string {
+	org := ""
+	if len(e.VcardArray) > 1 {
+		var fields [][]any
+		if json.Unmarshal(e.VcardArray[1], &fields) == nil {
+			for _, f := range fields {
+				if len(f) < 4 {
+					continue
+				}
+				v, _ := f[3].(string)
+				if f[0] == "fn" && v != "" {
+					return v
+				}
+				if f[0] == "org" && org == "" {
+					org = v
+				}
+			}
+		}
+	}
+	// JSContact (RFC 9553), used by KRNIC instead of jCard.
+	var card struct {
+		Name          struct{ Full string }
+		Organizations map[string]struct{ Name string }
+	}
+	if json.Unmarshal(e.Card, &card) == nil {
+		if card.Name.Full != "" {
+			return card.Name.Full
+		}
+		for _, id := range slices.Sorted(maps.Keys(card.Organizations)) {
+			if org == "" {
+				org = card.Organizations[id].Name
+			}
+		}
+	}
+	if org != "" {
+		return org
+	}
+	return e.Handle
+}
+
+func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	r := Result{Source: "rdap", Code: "parse"}
-	req, e := http.NewRequestWithContext(ctx, "GET", c.base+"/"+d, nil)
+	base := c.direct[tld(d)]
+	if base == "" {
+		base = c.base
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", base+"/"+d, nil)
 	if e != nil {
-		return r
+		return r, rdapInconclusive
 	}
 	req.Header.Set("Accept", "application/rdap+json, application/json")
 	req.Header.Set("User-Agent", "GeekDomainWatch/1.0")
 	resp, e := c.client.Do(req)
 	if e != nil {
 		r.Code = classify(e, "network")
-		return r
+		return r, rdapInconclusive
 	}
 	defer resp.Body.Close()
 	switch resp.StatusCode {
 	case 200:
 	case 429:
 		r.Code = "rate_limited"
-		return r
+		return r, rdapInconclusive
 	case 404:
 		r.Code = "not_found"
-		return r
+		// The parent registry does not know names in separately run zones.
+		if resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
+			return r, rdapAbsent
+		}
+		return r, rdapInconclusive
 	default:
 		r.Code = "other"
-		return r
+		return r, rdapInconclusive
 	}
 	b, e := read(resp.Body, 1<<20)
 	if e != nil {
 		r.Code = classify(e, "network")
-		return r
+		return r, rdapInconclusive
 	}
 	var data struct {
+		ObjectClassName, LdhName, UnicodeName string
+
+		Status   []string
 		Events   []struct{ EventAction, EventDate string }
-		Entities []struct {
-			Roles      []string
-			VcardArray []json.RawMessage
-			Handle     string
+		Entities []rdapEntity
+		Redacted []struct {
+			Name struct{ Type, Description string }
 		}
 	}
 	if json.Unmarshal(b, &data) != nil {
-		return r
+		return r, rdapInconclusive
+	}
+	name := data.LdhName
+	if name == "" {
+		name = data.UnicodeName
+	}
+	if name != "" && !sameName(name, d) {
+		return r, rdapInconclusive
 	}
 	r.Code = "no_expiry"
+	dated := false
+	// "registrar expiration" and ISNIC's "soft expiration" only fill in for a
+	// missing registry date.
+	best := 0
 	for _, event := range data.Events {
+		rank := 0
 		switch strings.ToLower(event.EventAction) {
 		case "expiration", "expiry":
-			if dt, ok := date(event.EventDate); ok {
-				r.Expiry = dt.Unix()
-				r.Code = ""
-			}
+			rank = 2
+		case "registrar expiration", "soft expiration":
+			rank = 1
+		}
+		dated = dated || rank > 0
+		if dt, ok := date(event.EventDate); ok && rank > 0 && rank >= best {
+			best = rank
+			r.Expiry = dt.Unix()
+			r.Code = ""
 		}
 	}
 	for _, entity := range data.Entities {
-		for _, role := range entity.Roles {
-			if role != "registrar" {
-				continue
-			}
-			r.Registrar = entity.Handle
-			if len(entity.VcardArray) > 1 {
-				var fields [][]any
-				if json.Unmarshal(entity.VcardArray[1], &fields) == nil {
-					for _, f := range fields {
-						if len(f) >= 4 && f[0] == "fn" {
-							r.Registrar, _ = f[3].(string)
-							return r
-						}
-					}
-				}
-			}
+		if slices.Contains(entity.Roles, "registrar") {
+			r.Registrar = entity.name()
+			break
 		}
 	}
-	return r
+	if data.ObjectClassName != "domain" || name == "" || slices.ContainsFunc(data.Status, inactive) {
+		return r, rdapInconclusive
+	}
+	// An unreadable date is a parsing gap, not a withheld one.
+	if dated {
+		return r, rdapRegistered
+	}
+	hidden := withheld[tld(d)] != nil
+	for _, v := range data.Redacted {
+		n := strings.ToLower(v.Name.Type + " " + v.Name.Description)
+		hidden = hidden || strings.Contains(n, "expiration date") || strings.Contains(n, "expiry date")
+	}
+	if hidden {
+		return Result{Source: SourceUnpublished, Registrar: r.Registrar}, rdapRegistered
+	}
+	return r, rdapRegistered
 }

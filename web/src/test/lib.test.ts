@@ -18,8 +18,8 @@ const BOTH = { telegram: true, email: true };
 const NONE = { telegram: false, email: false };
 
 describe("health score", () => {
-  it("excludes untrackable registrations but counts their SSL checks", () => {
-    const domain = makeDomain({ remaining_days: null, expires_at: null, expiry_source: "psl" });
+  it.each(["psl", "unpublished"] as const)("excludes %s registrations but counts their SSL checks", (source) => {
+    const domain = makeDomain({ remaining_days: null, expires_at: null, expiry_source: source });
     expect(computeHealth([domain], BOTH)).toMatchObject({ domainsTotal: 0, domainScore: null, sslClean: 1, score: 100 });
     expect(countByFilter([domain]).error).toBe(0);
     domain.ssl_targets = [makeTarget({ last_error: "network", remaining_days: null, expires_at: null })];

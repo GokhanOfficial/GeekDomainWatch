@@ -134,3 +134,28 @@ func TestChangedThresholdsDoNotDeliverStaleReminders(t *testing.T) {
 		t.Fatal(n, e)
 	}
 }
+
+func TestManualExpiryDrivesReminders(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.User("u", "a@example.com", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Exec("UPDATE user_notification_settings SET email_enabled=1"); err != nil {
+		t.Fatal(err)
+	}
+	now := int64(2000000000)
+	if _, err := s.Exec("INSERT INTO domains(user_id,name,expires_at,manual_expires_at,created_at,next_check_at) VALUES('u','example.com',?,?,1,1)", now+86400*200, now+86400*6); err != nil {
+		t.Fatal(err)
+	}
+	if err := Plan(s, now); err != nil {
+		t.Fatal(err)
+	}
+	row, err := db.One(s, "SELECT * FROM notifications WHERE status='pending'")
+	if err != nil || row.Int("threshold_days") != 7 || row.Int("expires_at") != now+86400*6 {
+		t.Fatal(row, err)
+	}
+}

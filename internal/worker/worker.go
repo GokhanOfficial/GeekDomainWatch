@@ -258,7 +258,11 @@ func (w *Worker) save(v db.Row, key string, r checker.Result, duration time.Dura
 		if v["target_id"] != nil {
 			kind, table, id = "ssl", "ssl_targets", v["target_id"]
 		}
-		old, e := db.One(tx, "SELECT expires_at,fail_count FROM "+table+" WHERE id=?", id)
+		columns := "expires_at,fail_count"
+		if kind == "domain" {
+			columns += ",manual_expires_at"
+		}
+		old, e := db.One(tx, "SELECT "+columns+" FROM "+table+" WHERE id=?", id)
 		if e == sql.ErrNoRows {
 			return nil
 		}
@@ -272,11 +276,12 @@ func (w *Worker) save(v db.Row, key string, r checker.Result, duration time.Dura
 		if r.Code == "" {
 			status = "ok"
 			fail = 0
-			// A PSL classification has no date. Storing zero would mark it expired.
-			if r.Source != checker.SourcePSL {
+			// A registry can confirm a domain without publishing an expiry.
+			// Persist NULL so that a missing date never triggers expiry alerts.
+			if r.Expiry != 0 {
 				expiry = r.Expiry
 			}
-			if notify.Day(r.Expiry) != notify.Day(old.Int("expires_at")) {
+			if old["manual_expires_at"] == nil && notify.Day(r.Expiry) != notify.Day(old.Int("expires_at")) {
 				if _, e = tx.Exec("DELETE FROM notifications WHERE subject_key=? AND status='pending'", key); e != nil {
 					return e
 				}
