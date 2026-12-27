@@ -28,7 +28,7 @@ func TestRegistryRateLimitStopsOtherQueries(t *testing.T) {
 		}()
 		return a, nil
 	}
-	c.servers["com"] = record{"registry.example.com", time.Now().Add(time.Hour)}
+	c.servers["com"] = record{host: "registry.example.com", until: time.Now().Add(time.Hour)}
 	for _, name := range []string{"example.com", "sub.example.com"} {
 		if r := c.whois(context.Background(), name); r.Code != "rate_limited" {
 			t.Fatal(r)

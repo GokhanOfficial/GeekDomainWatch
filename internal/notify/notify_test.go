@@ -159,3 +159,39 @@ func TestManualExpiryDrivesReminders(t *testing.T) {
 		t.Fatal(row, err)
 	}
 }
+
+func TestPrunedRemindersAreNotRepeated(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.User("u", "a@example.com", true, "")
+	s.Exec("UPDATE user_notification_settings SET email_enabled=1")
+	now := time.Now().Unix()
+	for name, age := range map[string]int64{"old.example": 91, "recent.example": 80} {
+		if _, err := s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u',?,?,1,1)", name, now-age*86400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The renewed date falls on the same day as the pruned reminder's, but
+	// a little inside the 90 days.
+	pruned := now - 90*86400 - 1
+	same := pruned - pruned%86400 + 86399
+	s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u','edge.example',?,1,1)", same)
+	id := int64(3)
+	s.Exec("INSERT INTO notifications(user_id,domain_id,kind,channel,subject_key,expiry_day,expires_at,threshold_days,status,next_attempt_at,created_at) VALUES('u',?,'domain','email',?,?,?,0,'sent',0,1)", id, Subject(id, 0), Day(pruned), pruned)
+	for range 2 {
+		if err := s.Prune(); err != nil {
+			t.Fatal(err)
+		}
+		if err := Plan(s, now); err != nil {
+			t.Fatal(err)
+		}
+		s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	}
+	rows, err := db.Rows(s, "SELECT DISTINCT d.name FROM notifications n JOIN domains d ON d.id=n.domain_id")
+	if err != nil || len(rows) != 1 || rows[0].String("name") != "recent.example" {
+		t.Fatal(rows, err)
+	}
+}

@@ -30,11 +30,15 @@ type Result struct {
 	Issuer    string `json:"issuer,omitempty"`
 	Covers    bool   `json:"cert_covers_host"`
 	Trusted   bool   `json:"chain_trusted"`
+	// RetryAfter is the seconds until a rate limited check may be repeated, or
+	// zero if only a long standing quota explains the refusal.
+	RetryAfter int64 `json:"-"`
 }
 
 type record struct {
-	host  string
-	until time.Time
+	host    string
+	missing bool // the TLD has no WHOIS service
+	until   time.Time
 }
 
 type Checker struct {
@@ -84,6 +88,10 @@ func classify(e error, def string) string {
 	return def
 }
 
+func failed(e error) Result {
+	return Result{Code: classify(e, "network"), RetryAfter: retrySeconds(e)}
+}
+
 var (
 	errLimit   = errors.New("response too large")
 	errNoWHOIS = errors.New("registry has no WHOIS service")
@@ -115,6 +123,10 @@ func (c *Checker) Domain(ctx context.Context, d string) Result {
 	}
 	if w.Registrar == "" && w.Code != "not_found" {
 		w.Registrar = r.Registrar
+	}
+	// RDAP usually recovers long before an exhausted WHOIS quota does.
+	if w.Code == "rate_limited" && r.Code == "rate_limited" && (w.RetryAfter == 0 || r.RetryAfter < w.RetryAfter) {
+		w.RetryAfter = r.RetryAfter
 	}
 	unreachable := !served || w.Code == "network" || w.Code == "timeout"
 	switch {
@@ -202,7 +214,8 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	req.Header.Set("User-Agent", "GeekDomainWatch/1.0")
 	resp, e := c.rdapGet(req)
 	if e != nil {
-		r.Code = classify(e, "network")
+		r = failed(e)
+		r.Source = "rdap"
 		return r, rdapInconclusive
 	}
 	defer resp.Body.Close()
@@ -210,6 +223,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	case 200:
 	case 429:
 		r.Code = "rate_limited"
+		r.RetryAfter = ceilSeconds(retryAfter(resp.Header.Get("Retry-After"), time.Now()))
 		return r, rdapInconclusive
 	case 404:
 		r.Code = "not_found"

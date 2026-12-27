@@ -9,7 +9,11 @@ import (
 	"github.com/GokhanOfficial/GeekDomainWatch/internal/db"
 )
 
-const day = 86400
+const (
+	day = 86400
+	// Sent reminders are pruned this long after the expiry, see db.Prune.
+	retention = 90 * day
+)
 
 func Remaining(expiry, now int64) int { return int(max(0, (expiry-now+day-1)/day)) }
 
@@ -55,6 +59,11 @@ func Plan(s *db.Store, now int64) error {
 			date := Day(expiry)
 			if _, e = tx.Exec("DELETE FROM notifications WHERE subject_key=? AND expiry_day<>? AND status='pending'", key, date); e != nil {
 				return e
+			}
+			// Pruning removed the proof that these were announced. Reminders are
+			// matched by day, so any moment of the expiry day counts.
+			if expiry-expiry%day < now-retention {
+				continue
 			}
 			days := v.Days("custom_days")
 			if days == nil {

@@ -38,14 +38,18 @@ export function computeHealth(domains: Domain[], channels: ActiveChannels): Heal
   const targets = active.flatMap((domain) => domain.ssl_targets);
 
   const domainScores = active.flatMap((domain) => {
-    if (domain.remaining_days !== null) return [expiryScore(domain.remaining_days)];
-    return domain.last_error ? [0.5] : [];
+    if (domain.remaining_days === null) return domain.last_error ? [0.5] : [];
+    const expiry = expiryScore(domain.remaining_days);
+    // The date is from an older check, unless the user entered it.
+    if (!domain.last_error || domain.expiry_source === "manual") return [expiry];
+    return [Math.min(expiry, domain.last_error === "not_found" ? 0.25 : 0.5)];
   });
   const sslScores = targets.flatMap((target) => {
     const issue = targetIssue(target);
     if (target.remaining_days === null) return issue ? [0.5] : [];
     const expiry = expiryScore(target.remaining_days);
-    return [issue === "san" || issue === "ca" ? Math.min(expiry, 0.4) : expiry];
+    if (issue === "san" || issue === "ca") return [Math.min(expiry, 0.4)];
+    return [issue === "error" ? Math.min(expiry, 0.5) : expiry];
   });
 
   const partial = (scores: number[]) => (scores.length ? Math.round(100 * average(scores)) : null);

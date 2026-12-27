@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"slices"
@@ -16,6 +17,16 @@ import (
 
 // maxWHOISAddresses bounds how many addresses of one server a query may reach.
 const maxWHOISAddresses = 3
+
+const (
+	ianaWHOIS = "whois.iana.org"
+
+	registryTTL   = 24 * time.Hour
+	registryRetry = 5 * time.Minute
+	// Includes the queue: after a start many TLDs ask the one IANA server, and
+	// lookup spaces them out. Each exchange has its own, shorter deadlines.
+	registryTimeout = time.Minute
+)
 
 // exchangeHost queries a server and, if it hangs up without a single byte,
 // its other addresses. HKIRC publishes one that resets every connection.
@@ -85,6 +96,9 @@ func (c *Checker) exchangeAddr(ctx context.Context, host, q string) (string, who
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	s, e := exchange(conn, q, 8*time.Second)
+	if e != nil && ctx.Err() != nil {
+		e = ctx.Err() // instead of the closed connection it caused
+	}
 	return s, peer, e
 }
 
@@ -139,21 +153,29 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 	c.mu.Lock()
 	v := c.servers[tld]
 	c.mu.Unlock()
-	if time.Now().Before(v.until) {
-		return v.host, nil
+	if !time.Now().Before(v.until) {
+		s, e := c.query(ctx, ianaWHOIS, tld)
+		if e == nil && strings.TrimSpace(s) == "" {
+			e = io.ErrUnexpectedEOF
+		}
+		switch {
+		case e == nil:
+			h := referral(s, "whois", "refer")
+			v = record{host: h, missing: h == "", until: time.Now().Add(registryTTL)}
+		case v.host != "" || v.missing:
+			// Servers rarely move, so the old answer beats none.
+			v.until = time.Now().Add(registryRetry)
+		default:
+			return "", e
+		}
+		c.mu.Lock()
+		c.servers[tld] = v
+		c.mu.Unlock()
 	}
-	s, e := c.query(ctx, "whois.iana.org", tld)
-	if e != nil {
-		return "", e
-	}
-	h := referral(s, "whois", "refer")
-	if h == "" {
+	if v.missing {
 		return "", errNoWHOIS
 	}
-	c.mu.Lock()
-	c.servers[tld] = record{h, time.Now().Add(24 * time.Hour)}
-	c.mu.Unlock()
-	return h, nil
+	return v.host, nil
 }
 
 // specialWHOIS maps second-level registries whose parent TLD WHOIS does not
@@ -221,7 +243,7 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 		}
 		host, e = c.registry(ctx, tld(d))
 		if e != nil {
-			return Result{Code: classify(e, "network")}, !errors.Is(e, errNoWHOIS)
+			return failed(e), !errors.Is(e, errNoWHOIS)
 		}
 	}
 	q := d
@@ -230,7 +252,7 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 	}
 	s, e := c.query(ctx, host, q)
 	if e != nil {
-		return Result{Code: classify(e, "network")}, true
+		return failed(e), true
 	}
 	r := parseRecord(s, d)
 	r.Registrar = c.registrarOrg(ctx, host, r.Registrar)
@@ -243,7 +265,9 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 	}
 	s, e = c.query(ctx, next, d)
 	if e != nil {
-		return Result{Code: classify(e, "network"), Registrar: r.Registrar}, true
+		final := failed(e)
+		final.Registrar = r.Registrar
+		return final, true
 	}
 	final := parseRecord(s, d)
 	if final.Registrar == "" {

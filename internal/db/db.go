@@ -21,6 +21,9 @@ var initial string
 //go:embed 0002_registration.sql
 var registration string
 
+//go:embed 0003_manual_date.sql
+var manualDate string
+
 type Store struct{ *sql.DB }
 type Queryer interface {
 	Query(string, ...any) (*sql.Rows, error)
@@ -48,7 +51,7 @@ func Open(path string) (*Store, error) {
 		if e := tx.QueryRow("PRAGMA user_version").Scan(&v); e != nil {
 			return e
 		}
-		if v > 2 {
+		if v > 3 {
 			return errors.New("unsupported schema")
 		}
 		if v == 0 {
@@ -60,7 +63,15 @@ func Open(path string) (*Store, error) {
 			if _, e := tx.Exec(registration); e != nil {
 				return e
 			}
-			if _, e := tx.Exec("PRAGMA user_version=2"); e != nil {
+		}
+		if v < 3 {
+			if _, e := tx.Exec(manualDate); e != nil {
+				return e
+			}
+			if e := fillManualDates(tx); e != nil {
+				return e
+			}
+			if _, e := tx.Exec("PRAGMA user_version=3"); e != nil {
 				return e
 			}
 		}
@@ -135,8 +146,8 @@ func (s *Store) Backup(path string) error {
 func (s *Store) Prune() error {
 	_, e := s.Exec(`DELETE FROM meta WHERE key GLOB 'whois_until:*' AND cast(value AS integer)<=unixepoch();
 DELETE FROM verification_tokens WHERE expires_at<=unixepoch() OR consumed_at IS NOT NULL;
-DELETE FROM check_logs WHERE checked_at<unixepoch('-90 days');
-DELETE FROM notifications WHERE status!='pending' AND expires_at<unixepoch('-90 days')`)
+DELETE FROM check_logs WHERE checked_at<unixepoch('now','-90 days');
+DELETE FROM notifications WHERE status!='pending' AND expires_at<unixepoch('now','-90 days')`)
 	return e
 }
 

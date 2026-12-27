@@ -42,6 +42,9 @@ const stamps = (domain: Domain) =>
 /** Compares server timestamps only, so a wrong client clock does not matter. */
 export function isRefreshed(before: Domain, after: Domain): boolean {
   const old = stamps(before);
+  // While the registry limits us, the server checks the certificates alone.
+  const skipped = after.last_error === "rate_limited" && after.next_check_at === before.next_check_at;
+  if (skipped && after.ssl_targets.length > 0) old.set("domain", null);
   return [...stamps(after)].every(([key, checkedAt]) => checkedAt !== null && checkedAt !== (old.get(key) ?? null));
 }
 

@@ -83,13 +83,13 @@ func TestBackoff(t *testing.T) {
 		fail  int64
 		hours int64
 	}{{"timeout", 1, 1}, {"network", 2, 6}, {"network", 3, 24}, {"no_expiry", 1, 24}, {"not_found", 1, 24}, {"rate_limited", 1, 12}} {
-		if delay(s, v.code, v.fail) != v.hours*3600 {
+		if delay(s, checker.Result{Code: v.code}, v.fail) != v.hours*3600 {
 			t.Fatal(v)
 		}
 	}
 	distinct := map[int64]bool{}
 	for range 50 {
-		d := delay(s, "", 0)
+		d := delay(s, checker.Result{}, 0)
 		distinct[d] = true
 		if d < 86400 || d > 90000 {
 			t.Fatal(d)

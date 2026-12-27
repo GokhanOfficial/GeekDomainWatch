@@ -155,7 +155,7 @@ func (a *api) preferences(w http.ResponseWriter, r *http.Request, c *caller) {
 			return
 		}
 	}
-	if _, e := a.Store.Exec("UPDATE users SET timezone=?,locale=? WHERE kratos_id=?", zone, locale, c.id); e != nil {
+	if e := a.Store.SetPreferences(c.id, zone, locale); e != nil {
 		storeError(w, r, e)
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -23,6 +24,8 @@ const (
 
 	// Shorter cooldowns are waited out, longer ones fall through to WHOIS.
 	maxRDAPWait = 5 * time.Second
+
+	maxRDAPCooldowns = 1024
 )
 
 var errBootstrap = errors.New("unusable RDAP bootstrap file")
@@ -182,20 +185,50 @@ func (c *Checker) rdapGet(req *http.Request) (*http.Response, error) {
 			return resp, e
 		}
 		wait := retryAfter(resp.Header.Get("Retry-After"), time.Now())
-		c.mu.Lock()
-		if until := time.Now().Add(wait); until.After(c.rdapUntil[resp.Request.URL.Host]) {
-			c.rdapUntil[resp.Request.URL.Host] = until
-		}
-		c.mu.Unlock()
+		c.setRDAPCooldown(resp.Request.URL.Host, wait)
 		if attempt > 0 || wait > maxRDAPWait {
 			return resp, nil
 		}
+		// A drained body lets the connection be reused.
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
+		// The limited host may be a redirect target. Waiting for it inside
+		// CheckRedirect would use up the client's timeout for the request.
+		if e := c.rdapReady(req.Context(), resp.Request.URL.Host); e != nil {
+			return nil, e
+		}
 	}
+}
+
+// setRDAPCooldown extends the cooldown of host, never shortens it.
+func (c *Checker) setRDAPCooldown(host string, wait time.Duration) {
+	host = strings.ToLower(host)
+	now := time.Now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for h, until := range c.rdapUntil {
+		if !now.Before(until) {
+			delete(c.rdapUntil, h)
+		}
+	}
+	until := now.Add(wait)
+	if !until.After(c.rdapUntil[host]) {
+		return
+	}
+	if _, known := c.rdapUntil[host]; !known {
+		for h := range c.rdapUntil {
+			if len(c.rdapUntil) < maxRDAPCooldowns {
+				break
+			}
+			delete(c.rdapUntil, h)
+		}
+	}
+	c.rdapUntil[host] = until
 }
 
 // rdapReady waits for a short cooldown of host and refuses during a long one.
 func (c *Checker) rdapReady(ctx context.Context, host string) error {
+	host = strings.ToLower(host)
 	for {
 		c.mu.Lock()
 		wait := time.Until(c.rdapUntil[host])
@@ -207,7 +240,7 @@ func (c *Checker) rdapReady(ctx context.Context, host string) error {
 			return nil
 		}
 		if wait > maxRDAPWait {
-			return rateLimited
+			return pausedError{wait}
 		}
 		select {
 		case <-time.After(wait):

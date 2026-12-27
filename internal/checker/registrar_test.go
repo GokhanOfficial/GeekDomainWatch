@@ -24,7 +24,7 @@ func TestRegistrarHandles(t *testing.T) {
 		{"whois.example.com", "example.com", "registrar:    REG-EXAMPLE\nexpire: 13.09.2028\n", "", "", "REG-EXAMPLE"},
 	} {
 		c := New()
-		c.servers[tld(tc.domain)] = record{tc.host, time.Now().Add(time.Hour)}
+		c.servers[tld(tc.domain)] = record{host: tc.host, until: time.Now().Add(time.Hour)}
 		objects := 0
 		c.query = func(_ context.Context, h, q string) (string, error) {
 			switch {

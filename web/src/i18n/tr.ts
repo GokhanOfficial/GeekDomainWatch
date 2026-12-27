@@ -201,6 +201,7 @@ export const tr = {
       "Kayıt kurumu bitiş tarihini veya firmayı paylaşmıyorsa buradan manuel olarak girebilirsiniz. Girilen tarih bildirimlerde kullanılır; alanı temizleyip kaydederseniz otomatik bilgiye dönülür.",
     manualExpiry: "Manuel bitiş tarihi",
     manualExpiryHint: "Seçilen gün hesap saat diliminize göre değerlendirilir.",
+    manualExpiryInvalid: "Geçerli ve eksiksiz bir tarih girin.",
     manualRegistrar: "Manuel registrar",
     manualRegistrarHint: "Boş bırakırsanız kayıt kurumundan gelen bilgi gösterilir.",
     manualRegistrarPlaceholder: "Örn. Example Registrar…",

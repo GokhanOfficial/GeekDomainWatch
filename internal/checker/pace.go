@@ -30,6 +30,32 @@ type gate struct {
 
 var rateLimited = errors.New("rate_limited")
 
+// pausedError is a rateLimited error with a known, short end.
+type pausedError struct{ wait time.Duration }
+
+func (pausedError) Error() string { return rateLimited.Error() }
+
+func (pausedError) Is(target error) bool { return target == rateLimited }
+
+// retrySeconds returns the seconds until a refused request may be repeated, or
+// zero if the error does not tell.
+func retrySeconds(e error) int64 {
+	var p pausedError
+	if !errors.As(e, &p) {
+		return 0
+	}
+	return ceilSeconds(p.wait)
+}
+
+func ceilSeconds(d time.Duration) int64 { return int64((d + time.Second - 1) / time.Second) }
+
+const (
+	// Longer pauses are reported to the caller instead of being waited out.
+	maxIntervalWait = 15 * time.Second
+	// Blocks up to this length come from an interval notice, never a quota.
+	maxIntervalBlock = 100 * time.Second
+)
+
 // whoisInterval lists registries that ask for more than the usual pause.
 var whoisInterval = map[string]time.Duration{
 	"whois.hkirc.hk": 11 * time.Second, // "at least 10-second"
@@ -83,8 +109,10 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 		g.blocked = time.Unix(until, 0)
 		g.loaded = true
 	}
-	if time.Now().Before(g.blocked) {
+	if wait := time.Until(g.blocked); wait > maxIntervalBlock {
 		return "", rateLimited
+	} else if wait > 0 {
+		return "", pausedError{wait}
 	}
 	interval := max(2*time.Second, whoisInterval[host])
 	name, _, _ := strings.Cut(q, "/")
@@ -99,17 +127,21 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 		s, e := c.exchangeHost(ctx, host, q)
 		// Counted from the end: a failover may have sent the query late.
 		g.next = time.Now().Add(interval)
-		if e != nil || parseRecord(s, name).Code != "rate_limited" {
+		if e != nil || answered(host, s) || parseRecord(s, name).Code != "rate_limited" {
 			return s, e
 		}
 		// Callers postpone a limited check for hours, so honor a short pause
 		// here and ask once more.
 		if pause := intervalNotice(s); pause > 0 {
+			if pause > maxIntervalWait {
+				g.blocked = time.Now().Add(pause)
+				return "", pausedError{pause}
+			}
 			g.next = time.Now().Add(max(interval, pause))
 			if attempt == 0 {
 				continue
 			}
-			return "", rateLimited
+			return "", pausedError{pause}
 		}
 		g.blocked = time.Now().Add(12 * time.Hour)
 		if c.backoff != nil && c.backoff.SetMeta(key, strconv.FormatInt(g.blocked.Unix(), 10)) != nil {
@@ -119,8 +151,18 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 	}
 }
 
+// answered recognizes replies that are no domain records but did deliver what
+// was asked for: an IANA referral or a registrar object.
+func answered(host, s string) bool {
+	if host == ianaWHOIS {
+		return referral(s, "whois", "refer") != ""
+	}
+	f := fields(s)
+	return f["org"] != "" && (f["nic-hdl"] != "" || f["registrar"] != "")
+}
+
 func (c *Checker) registry(ctx context.Context, tld string) (string, error) {
-	return await(ctx, &c.discovery, tld, 10*time.Second, func(ctx context.Context) (string, error) {
+	return await(ctx, &c.discovery, tld, registryTimeout, func(ctx context.Context) (string, error) {
 		return c.resolveRegistry(ctx, tld)
 	})
 }

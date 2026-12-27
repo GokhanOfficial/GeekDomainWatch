@@ -20,7 +20,6 @@ import { useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import {
   countByFilter,
-  isAwaitingFirstCheck,
   selectDomains,
   severityForDays,
   type ActiveChannels,
@@ -81,7 +80,7 @@ function ExpiryCell({ domain }: { domain: Domain }) {
   if (domain.remaining_days === null || domain.expires_at === null) {
     return (
       <span className="text-xs text-muted-foreground">
-        {isAwaitingFirstCheck(domain) && !domain.last_error ? t.table.pending : t.common.unknown}
+        {domain.last_checked_at === null ? t.table.pending : t.common.unknown}
       </span>
     );
   }

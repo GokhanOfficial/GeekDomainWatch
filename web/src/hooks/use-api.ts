@@ -37,6 +37,7 @@ export function useDomainDetail(id: number, enabled: boolean) {
     queryKey: keys.domain(id),
     queryFn: ({ signal }) => api.domain(id, signal),
     enabled,
+    refetchInterval: (query) => (query.state.data && awaitsResults([query.state.data]) ? 3000 : false),
     placeholderData: (): DomainDetail | undefined => {
       const cached = client.getQueryData<Domain[]>(keys.domains)?.find((domain) => domain.id === id);
       return cached ? { ...cached, check_logs: [], notifications: [] } : undefined;

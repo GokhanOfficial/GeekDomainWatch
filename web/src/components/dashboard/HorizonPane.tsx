@@ -1,5 +1,5 @@
 import { useQueryClient } from "@tanstack/react-query";
-import { useMemo, useState, type ComponentProps, type KeyboardEvent } from "react";
+import { useMemo, useState, type ComponentProps, type KeyboardEvent, type MouseEvent } from "react";
 import { Link } from "@/components/Link";
 import { Badge, Dot } from "@/components/ui/badge";
 import { Skeleton } from "@/components/ui/feedback";
@@ -55,18 +55,26 @@ function Shape({ mark }: { mark: RadarMark }) {
 
 /** Focusable SVG button. The transparent circle gives small marks a 28px target. */
 function MarkButton({ mark, onActivate, ...props }: { mark: RadarMark; onActivate?: () => void } & ComponentProps<"g">) {
+  // Tooltip and menu triggers pass their own handlers, which must run as well.
+  function handleClick(event: MouseEvent<SVGGElement>) {
+    props.onClick?.(event);
+    onActivate?.();
+  }
   function handleKey(event: KeyboardEvent<SVGGElement>) {
+    props.onKeyDown?.(event);
+    if (!onActivate) return;
     if (event.key !== "Enter" && event.key !== " ") return;
     event.preventDefault();
-    onActivate?.();
+    onActivate();
   }
   return (
     <g
       role="button"
       tabIndex={0}
       className="horizon-mark"
-      {...(onActivate && { onClick: onActivate, onKeyDown: handleKey })}
       {...props}
+      onClick={handleClick}
+      onKeyDown={handleKey}
     >
       <circle r="14" className="halo" />
       <Shape mark={mark} />

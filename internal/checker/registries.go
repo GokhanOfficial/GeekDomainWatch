@@ -137,6 +137,7 @@ func inactive(status string) bool {
 	if strings.HasPrefix(s, "notavailable") {
 		return false
 	}
+	s = strings.ReplaceAll(s, "unavailable", "")
 	for _, v := range []string{"available", "free", "reserved", "blocked", "quarantine", "withdrawn", "redemption", "pendingdelete", "invalid", "notregistered"} {
 		if strings.Contains(s, v) {
 			return true
@@ -236,6 +237,9 @@ func registryDate(s, d string, f map[string]string) (time.Time, bool) {
 		}
 	case "tw":
 		if m := twExpiry.FindStringSubmatch(s); m != nil {
+			if m[2] != "" && len(m[1]) == len(time.DateOnly) {
+				return parse("2006-01-02 -0700", m[1]+" +0800")
+			}
 			if m[2] != "" {
 				return parse("2006-01-02 15:04:05 -0700", m[1]+" +0800")
 			}
@@ -275,20 +279,64 @@ func parseRecord(s, d string) Result {
 			return r
 		}
 	}
-	text := strings.Join(strings.Fields(strings.ToLower(s)), " ")
-	has := func(phrases ...string) bool {
-		return slices.ContainsFunc(phrases, func(v string) bool { return strings.Contains(text, v) })
-	}
 	switch {
-	case has("requests of this client are not permitted", "ip address used to perform the query is not authorised", "ip address used to perform the query is not authorized", "access denied"):
+	case has(flatten(s), "requests of this client are not permitted", "ip address used to perform the query is not authorised", "ip address used to perform the query is not authorized", "access denied"):
 		return Result{Code: "other"}
-	case has("limit exceeded", "query rate", "too many requests", "try again later", "rate limit"), intervalNotice(text) > 0:
-		return Result{Code: "rate_limited"}
-	case has("no match", "not found", "no entries found", "no data found", "no object found", "domain available", "status: free",
-		"status: available", "nothing found", "no data was found", "no such domain", "object_not_found", "has not been registered",
-		"domain is not registered", "is available for registration", "no information was found matching", "no information available about domain name"),
-		d != "" && has(d+" is free"):
+	case absent(s, d):
 		r.Code = "not_found"
+	case limitNotice(s):
+		return Result{Code: "rate_limited"}
 	}
 	return r
+}
+
+func flatten(s string) string { return strings.Join(strings.Fields(strings.ToLower(s)), " ") }
+
+func has(text string, phrases ...string) bool {
+	return slices.ContainsFunc(phrases, func(v string) bool { return strings.Contains(text, v) })
+}
+
+// payload drops the "%" and "#" comment lines in which registries print their
+// policy. Some send their whole answer as comments; that is kept as it is.
+func payload(s string) string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if v := strings.TrimSpace(line); v != "" && v[0] != '%' && v[0] != '#' {
+			out = append(out, line)
+		}
+	}
+	if len(out) == 0 {
+		return s
+	}
+	return strings.Join(out, "\n")
+}
+
+func limitNotice(s string) bool {
+	text := flatten(payload(s))
+	return has(text, "limit exceeded", "query rate exceeded", "query rate limit", "exceeding query rate", "too many requests", "try again later", "rate limit") || intervalNotice(text) > 0
+}
+
+func missingPhrase(text, d string) bool {
+	return has(text, "no match", "not found", "no entries found", "no data found", "no object found", "domain available", "status: free",
+		"status: available", "nothing found", "no data was found", "no such domain", "object_not_found", "has not been registered",
+		"domain is not registered", "is available for registration", "no information was found matching", "no information available about domain name") ||
+		d != "" && strings.Contains(text, d+" is free")
+}
+
+// absent reports an answer that d is not registered. Registries append their
+// limits to such answers too, so it is asked before limitNotice; only a phrase
+// in a comment gives way to a limit stated in the reply proper.
+func absent(s, d string) bool {
+	if missingPhrase(flatten(payload(s)), d) {
+		return true
+	}
+	if !missingPhrase(flatten(s), d) {
+		return false
+	}
+	for _, line := range strings.Split(strings.ToLower(s), "\n") {
+		if d != "" && strings.Contains(line, d) && missingPhrase(line, d) {
+			return true
+		}
+	}
+	return !limitNotice(s)
 }

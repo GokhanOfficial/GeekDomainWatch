@@ -11,7 +11,7 @@ import { keys, useAction, useDomainDetail, useDomains, useNotificationSettings }
 import { ME_KEY, useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import { ApiError, api } from "@/lib/api";
-import { isAwaitingFirstCheck, severityForDays } from "@/lib/domain-status";
+import { severityForDays } from "@/lib/domain-status";
 import type { Domain, DomainDetail } from "@/types/api";
 import { AlertsTab } from "./AlertsTab";
 import { CheckButton } from "./CheckButton";
@@ -91,7 +91,7 @@ function SheetBody({
           title={t.detail.lastError(t.checkErrors[domain.last_error] ?? domain.last_error)}
           className="mx-4 mb-4 sm:mx-5"
         >
-          {domain.expires_at !== null && t.detail.keepsOld}
+          {domain.expires_at !== null && domain.expiry_source !== "manual" && t.detail.keepsOld}
         </Notice>
       )}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-3 border-y bg-card-muted px-4 py-3 sm:px-5">
@@ -162,7 +162,7 @@ function ExpiryBadge({ domain }: { domain: Domain }) {
   if (domain.expiry_source === "unpublished") return <Badge>{t.table.withheld}</Badge>;
   if (domain.expiry_source === "psl") return <Badge>{t.table.privateSuffix}</Badge>;
   if (domain.remaining_days === null) {
-    return <Badge>{isAwaitingFirstCheck(domain) ? t.table.pending : t.common.unknown}</Badge>;
+    return <Badge>{domain.last_checked_at === null ? t.table.pending : t.common.unknown}</Badge>;
   }
   const tone = domain.notify_paused ? "idle" : severityForDays(domain.remaining_days);
   return (

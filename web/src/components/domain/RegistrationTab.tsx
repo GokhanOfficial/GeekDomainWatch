@@ -14,37 +14,52 @@ const REGISTRAR_MAX = 200;
 export function RegistrationTab({ domain }: { domain: Domain }) {
   const { t } = useI18n();
   const [expiry, setExpiry] = useState(domain.manual_expiry ?? "");
+  // A half-typed date reads as an empty value, which would clear the saved one.
+  const [badDate, setBadDate] = useState(false);
+  // React cannot clear such text, because the value it sees is already empty.
+  const [inputKey, setInputKey] = useState(0);
   const [registrar, setRegistrar] = useState(domain.manual_registrar ?? "");
 
   const save = useAction((body: UpdateDomainBody) => api.updateDomain(domain.id, body), {
-    invalidate: [keys.domain(domain.id), keys.domains],
+    invalidate: [keys.domain(domain.id), keys.domains, keys.notifications],
     onSuccess: () => toast.ok(t.detail.registrationSaved),
   });
+
+  function resetExpiry(value: string) {
+    setExpiry(value);
+    setBadDate(false);
+    setInputKey((key) => key + 1);
+  }
 
   const nextExpiry = expiry.trim() || null;
   const nextRegistrar = registrar.trim() || null;
   const body: UpdateDomainBody = {};
-  if (nextExpiry !== domain.manual_expiry) body.manual_expiry = nextExpiry;
+  if (!badDate && nextExpiry !== domain.manual_expiry) body.manual_expiry = nextExpiry;
   if (nextRegistrar !== domain.manual_registrar) body.manual_registrar = nextRegistrar;
 
   return (
     <div>
       <div className="space-y-4 px-4 py-4 sm:px-5">
         <p className="text-xs leading-5 text-muted-foreground">{t.detail.manualIntro}</p>
-        <Field label={t.detail.manualExpiry} hint={t.detail.manualExpiryHint}>
+        <Field label={t.detail.manualExpiry} hint={t.detail.manualExpiryHint} error={badDate && t.detail.manualExpiryInvalid}>
           {(control) => (
             <div className="flex items-center gap-2">
               <Input
+                key={inputKey}
                 {...control}
                 type="date"
                 min="1970-01-01"
                 max="9999-12-31"
                 value={expiry}
                 className="flex-1"
-                onChange={(event) => setExpiry(event.target.value)}
+                onChange={(event) => {
+                  setExpiry(event.target.value);
+                  setBadDate(event.target.validity.badInput);
+                }}
+                onBlur={(event) => setBadDate(event.target.validity.badInput)}
               />
-              {expiry && (
-                <Button type="button" variant="outline" size="sm" onClick={() => setExpiry("")}>
+              {(expiry || badDate) && (
+                <Button type="button" variant="outline" size="sm" onClick={() => resetExpiry("")}>
                   {t.detail.useAuto}
                 </Button>
               )}
@@ -78,11 +93,12 @@ export function RegistrationTab({ domain }: { domain: Domain }) {
       </div>
       <div className="sticky bottom-0 bg-card px-4 pb-4 sm:px-5">
         <SaveBar
-          dirty={Object.keys(body).length > 0}
+          dirty={badDate || Object.keys(body).length > 0}
+          disabled={badDate}
           busy={save.isPending}
           onSave={() => save.mutate(body)}
           onDiscard={() => {
-            setExpiry(domain.manual_expiry ?? "");
+            resetExpiry(domain.manual_expiry ?? "");
             setRegistrar(domain.manual_registrar ?? "");
           }}
         />

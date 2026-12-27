@@ -278,7 +278,7 @@ func TestRDAPUnpublished(t *testing.T) {
 func TestDirectRDAPIsConclusive(t *testing.T) {
 	for status, code := range map[int]string{404: "not_found", 429: "rate_limited", 500: "other"} {
 		c, seen := stub(t, status, "", nil)
-		if r := c.Domain(context.Background(), "example.ch"); r != (Result{Source: "rdap", Code: code}) || len(*seen) != 0 {
+		if r := c.Domain(context.Background(), "example.ch"); r.Source != "rdap" || r.Code != code || (r.RetryAfter == 60) != (status == 429) || len(*seen) != 0 {
 			t.Errorf("%d: %+v %v", status, r, *seen)
 		}
 	}

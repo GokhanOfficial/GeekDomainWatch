@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { isRefreshed } from "@/hooks/use-check";
 import { en } from "@/i18n/en";
 import { tr } from "@/i18n/tr";
 import { ApiError } from "@/lib/api";
@@ -49,6 +50,30 @@ describe("health score", () => {
     expect(computeHealth([broken], BOTH).score).toBeLessThan(full);
     const paused = makeDomain({ remaining_days: 0, notify_paused: true });
     expect(computeHealth([makeDomain(), paused], BOTH).score).toBe(100);
+  });
+});
+
+describe("health score with current errors", () => {
+  it("does not let old dates hide a failing check", () => {
+    const failingSsl = makeDomain({ ssl_targets: [makeTarget({ last_error: "network" })] });
+    expect(computeHealth([failingSsl], BOTH)).toMatchObject({ sslScore: 50, domainScore: 100 });
+    expect(computeHealth([makeDomain({ last_error: "timeout" })], BOTH)).toMatchObject({ domainScore: 50, sslScore: 100 });
+    expect(computeHealth([makeDomain({ last_error: "not_found" })], BOTH).domainScore).toBe(25);
+    const manual = makeDomain({ last_error: "timeout", expiry_source: "manual" });
+    expect(computeHealth([manual], BOTH).domainScore).toBe(100);
+    // An error never raises a score that is already lower.
+    expect(computeHealth([makeDomain({ last_error: "timeout", remaining_days: 0 })], BOTH).domainScore).toBe(0);
+  });
+
+  it("finishes a check of a rate limited registry with its certificates", () => {
+    const target = makeTarget({ last_checked_at: 10 });
+    const before = makeDomain({ last_error: "rate_limited", last_checked_at: 5, next_check_at: 900, ssl_targets: [target] });
+    const after = { ...before, ssl_targets: [{ ...target, last_checked_at: 20 }] };
+    expect(isRefreshed(before, before)).toBe(false);
+    expect(isRefreshed(before, after)).toBe(true);
+    // Queued again, so its own result is still to come.
+    expect(isRefreshed(before, { ...after, next_check_at: 700 })).toBe(false);
+    expect(isRefreshed({ ...before, last_error: "" }, { ...after, last_error: "" })).toBe(false);
   });
 });
 

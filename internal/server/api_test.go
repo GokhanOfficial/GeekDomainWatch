@@ -440,3 +440,59 @@ func TestManualRegistration(t *testing.T) {
 		t.Fatal(n, err)
 	}
 }
+
+func TestManualExpiryFollowsTimezone(t *testing.T) {
+	v := newEnv(t)
+	zone := func(name string) {
+		t.Helper()
+		v.want(200, "", "user", "PATCH", "/api/v1/me/preferences", `{"timezone":"`+name+`","locale":"tr"}`)
+	}
+	zone("America/Sao_Paulo")
+	id := v.id(v.want(201, "", "user", "POST", "/api/v1/domains", `{"input":"example.com","monitor_ssl":true}`))
+	other := v.id(v.want(201, "", "other", "POST", "/api/v1/domains", `{"input":"example.com","monitor_ssl":false}`))
+	path := "/api/v1/domains/" + id
+	// Midnight does not exist on this day in this zone.
+	if r := v.want(200, "", "user", "PATCH", path, `{"manual_expiry":"2018-11-04"}`); r.body["manual_expiry"] != "2018-11-04" {
+		t.Fatal(r.raw)
+	}
+	zone("America/New_York")
+	r := v.want(200, "", "user", "PATCH", path, `{"manual_expiry":"2032-02-29"}`)
+	before := time.Date(2032, 3, 1, 4, 59, 59, 0, time.UTC).Unix()
+	if r.body["expires_at"] != float64(before) {
+		t.Fatal(r.raw)
+	}
+	v.want(200, "", "other", "PATCH", "/api/v1/domains/"+other, `{"manual_expiry":"2032-02-29"}`)
+	add := func(uid, domain, kind, status string, days int) {
+		v.exec("INSERT INTO notifications(user_id,domain_id,kind,channel,subject_key,expiry_day,expires_at,threshold_days,status,next_attempt_at,created_at) VALUES(?,?,?,'email',?,'x',?,?,?,0,1)", uid, domain, kind, kind+domain, before, days, status)
+	}
+	add("u1", id, "domain", "pending", 1)
+	add("u1", id, "domain", "sent", 7)
+	add("u1", id, "ssl", "pending", 1)
+	add("u2", other, "domain", "pending", 1)
+
+	left := func(want int) {
+		t.Helper()
+		var n int
+		if err := v.s.QueryRow("SELECT count(*) FROM notifications").Scan(&n); err != nil || n != want {
+			t.Fatal(n, err)
+		}
+	}
+	// Saving only the language sends the unchanged zone along.
+	zone("America/New_York")
+	left(4)
+	zone("Asia/Tokyo")
+	left(3)
+	r = v.want(200, "", "user", "GET", path, "")
+	if r.body["manual_expiry"] != "2032-02-29" || r.body["expires_at"] != float64(time.Date(2032, 2, 29, 14, 59, 59, 0, time.UTC).Unix()) {
+		t.Fatal(r.raw)
+	}
+	r = v.want(200, "", "other", "GET", "/api/v1/domains/"+other, "")
+	if r.body["expires_at"] != float64(time.Date(2032, 2, 29, 23, 59, 59, 0, time.UTC).Unix()) {
+		t.Fatal("other account changed", r.raw)
+	}
+	v.want(200, "", "user", "PATCH", path, `{"manual_expiry":null}`)
+	zone("UTC")
+	if r = v.want(200, "", "user", "GET", path, ""); r.body["manual_expiry"] != nil || r.body["expires_at"] != nil {
+		t.Fatal(r.raw)
+	}
+}

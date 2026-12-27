@@ -120,6 +120,8 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
    - `custom_domain_days_json TEXT` (nullable; null = inherit user default)
    - `custom_ssl_days_json TEXT` (nullable; null = inherit user default)
    - `notes TEXT NOT NULL DEFAULT ''` (max 500 chars)
+   - `manual_registrar TEXT`, `manual_expiry_date TEXT` (nullable user overrides; `YYYY-MM-DD`)
+   - `manual_expires_at INTEGER` (end of `manual_expiry_date` in the account's timezone; recomputed when that changes)
    - `created_at INTEGER NOT NULL`
    - `UNIQUE(user_id, name)`
    - Index: `idx_domains_due(next_check_at)`
@@ -210,7 +212,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
    - If registry response lacks an expiry field and contains `Registrar WHOIS Server:` / `Whois Server:` / `refer:` pointing to a different valid hostname, perform at most 1 SSRF-guarded referral hop.
    - Parse expiry with priority-ordered keys (normalizing TRABIS dot padding like `Expires on..............:`) and flexible date parser (`RFC3339`, `UTC`/`GMT`, `2028-Sep-13.`, `YYYY-MM-DD`, `YYYY.MM.DD`, `DD.MM.YYYY`, `DD-Mon-YYYY`, etc.).
    - For TRABIS, read `Organization Name` only within the `** Registrar:` section when the inline registrar is blank.
-   - Detect text rate-limit (`limit exceeded`, `query rate`, `too many requests`, `try again later`) and not-found phrases.
+   - Detect text rate-limit (`limit exceeded`, `query rate exceeded`, `too many requests`, `try again later`, …) and not-found phrases. Not-found wins, and `%`/`#` comment lines count as a limit only if the reply has nothing else.
 
 ### SSL Lookup Flow
 1. Resolve host IPs via SSRF guard (reject all private/reserved IPv4 & IPv6 CIDRs).
@@ -219,12 +221,12 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
 4. Separately verify trust chain (`leaf.Verify` with received intermediates against system roots) → `chain_trusted` (`true`/`false`).
 
 ### Worker Scheduling & Notification Planning
-- **Concurrency:** `WORKER_CONCURRENCY` goroutines consuming prioritized manual checks + scheduled due checks.
+- **Concurrency:** `WORKER_CONCURRENCY` goroutines consuming prioritized manual checks + scheduled due checks. At most one registration job per TLD, one worker is kept free for SSL if there are several, and each job is limited to 60s.
 - **Transient Error Preservation:** On error, preserve existing `expires_at`, `registrar`, `cert_covers_host`, `chain_trusted`; increment `fail_count`; record `last_error`; write `check_logs`.
 - **Next Check Backoff:**
   - Success: `now + check_interval_hours*3600 + rand(0..3600)`
   - `not_found` / `no_expiry`: `+24h`
-  - `rate_limited`: `+12h`
+  - `rate_limited`: the announced `Retry-After` (at least 60s, plus jitter), `+12h` for an exhausted WHOIS quota
   - Other errors: fail 1 → `+1h`, fail 2 → `+clamp(fail_retry_hours, 1, 24)h`, fail 3+ → `+24h`
 - **Expiry Renewal Cleanup:** When `new_expiry_day != old_expiry_day`, delete `pending` notifications for that `subject_key`.
 - **Threshold Selection (`select_thresholds`):**
@@ -287,7 +289,7 @@ Common auth errors:
   - Body (partial): `{"notify_paused":false,"custom_domain_days":[90,30,7,1],"custom_ssl_days":null,"notes":"..."}` (`null` clears custom override to inherit user default; non-null array validates `1..=365`, unique, `1..=12` items). Updating thresholds cleans removed pending notifications.
 - `DELETE /api/v1/domains/{id}` (CSRF) → `204`
 - `POST /api/v1/domains/{id}/check` (CSRF)
-  - Triggers immediate async check for domain + all SSL targets. 60s per-domain cooldown (`429` with `retry_after_secs`). Returns `202 {"status":"queued"}`.
+  - Triggers immediate async check for domain + all SSL targets. 60s per-domain cooldown (`429` with `retry_after_secs`). While the registry is rate limited, only the SSL targets are queued. Returns `202 {"status":"queued"}`.
 - `POST /api/v1/domains/{id}/targets` (CSRF)
   - Body: `{"host":"api.example.com","port":443}` — validates host is domain or subdomain of domain, enforces `target_limit`, inserts and queues immediate SSL check. Returns `201`.
 - `DELETE /api/v1/domains/{id}/targets/{targetId}` (CSRF)
