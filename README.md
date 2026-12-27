@@ -43,7 +43,7 @@
 ## Key Features
 
 - **Multi-User Web Service (Ory Kratos SSO):** Strictly fail-closed authentication against Ory Kratos (`/sessions/whoami`, 20s SHA-256 singleflight cache, AAL2 step-up support). Admin authority is dynamically evaluated from Kratos (`metadata_public.role`), never stored in the application database.
-- **RDAP → WHOIS Domain Monitoring:** Public Suffix List + IDN punycode normalization, `rdap.org` lookups with automatic WHOIS fallback (including on `429`), dynamic IANA TLD discovery, thin-WHOIS referral following, and flexible multi-format date parsing.
+- **RDAP → WHOIS Domain Monitoring:** Public Suffix List + IDN punycode normalization, direct IANA RDAP bootstrap (`data.iana.org/rdap/dns.json`, 24h cache) + per-host `Retry-After` backoff with automatic WHOIS fallback, dynamic IANA TLD discovery, multi-IP WHOIS failover, thin-WHOIS referral following, cached registrar handle resolution, withheld-expiry detection, and per-user manual expiry/registrar overrides.
 - **Optional SSL/TLS Monitoring:** Monitor `0..N` SSL targets per domain on custom ports (`1–65535`). Inspects expired or self-signed certificates while separately reporting `SAN/CN` wildcard coverage, `CA` chain trust, and issuer.
 - **Notifier-Only Telegram Bot (Admin-Managed):** Admins configure the bot token once from the Admin Panel (encrypted at rest with AES-256-GCM; hot-reloaded without restarting). Users pair their private chat with a one-time QR / deep-link (`t.me/<bot>?start=link_...`). All settings stay in the web UI.
 - **SMTP Email Alerts (Admin-Managed):** Supports `SMTPS (465)`, `STARTTLS (587)`, and plaintext relay with multipart HTML + text digests. Users can use their verified Kratos email or verify a custom address with a 6-digit OTP code.

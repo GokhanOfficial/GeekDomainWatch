@@ -14,7 +14,8 @@ import (
 const SourceUnpublished = "unpublished"
 
 // directRDAP lists registries that run RDAP without being in the IANA
-// bootstrap file while refusing port 43, so their RDAP answer is final.
+// bootstrap file, which would otherwise mean they have none. They also refuse
+// port 43, so their RDAP answer is final.
 func directRDAP() map[string]string {
 	return map[string]string{
 		"ch": "https://rdap.nic.ch/domain",
@@ -50,32 +51,48 @@ func equals(key, value string) func(record43) bool {
 // .es is absent on purpose: port 43 is open to approved addresses only, so a
 // refused or empty reply says nothing about the domain.
 var withheld = map[string]func(record43) bool{
-	"ae": sponsored,
-	"at": sponsored,
-	"au": sponsored,
-	"be": sponsored,
+	"ae": sponsored, // record without any dates
+	"at": sponsored, // shows only the registration and change dates
+	"au": sponsored, // policy: only the last modification is public, also in RDAP
+	"be": sponsored, // shows only the registration date
+	// Only the registration status is public.
 	"bg": func(r record43) bool {
 		return strings.HasPrefix(strings.ToLower(r.fields["registration status"]), "busy")
 	},
-	"ch": sponsored,
-	"de": equals("status", "connect"),
-	"eu": sponsored,
-	"gg": untilCancelled,
-	"hu": dated,
-	// .ir publishes the date unless the holder opted out.
-	"ir": func(r record43) bool {
-		return strings.Contains(strings.ToLower(r.fields["remarks"]), "hidden by the domain holder")
-	},
-	"je": untilCancelled,
-	"li": sponsored,
-	"lu": sponsored,
-	"lv": equals("status", "active"),
-	"nl": sponsored,
-	"no": sponsored,
-	"nz": sponsored,
-	"pe": sponsored,
-	"ro": sponsored,
+	"ch": sponsored,                   // RDAP only, without an expiry event
+	"de": equals("status", "connect"), // DENIC shows nothing but the status
+	"eu": sponsored,                   // EURid shows no dates on port 43
+	"gg": untilCancelled,              // no term: annual fee until cancelled
+	"hu": dated,                       // expiry is published on the registry website only, not on port 43
+	"ir": undatedIR,                   // date shown for some names only; holders can hide it
+	"je": untilCancelled,              // run together with .gg
+	"li": sponsored,                   // run together with .ch
+	"lu": sponsored,                   // record without an expiry date
+	"lv": equals("status", "active"),  // shows only the status and last update
+	"nl": sponsored,                   // SIDN shows only creation and update dates
+	"no": sponsored,                   // Norid shows only creation and update dates
+	"nz": sponsored,                   // shows only creation and update dates
+	"pe": sponsored,                   // record without any dates
+	"ro": sponsored,                   // shows only the registration date
+	// Record without an expiry date or registrar.
 	"sa": func(r record43) bool { return r.fields["registrant name"] != "" && r.fields["name server"] != "" },
+}
+
+// undatedIR accepts an explicit privacy remark or a delegation. Names that are
+// merely restricted get a record too, but without name servers. A date that is
+// present but unreadable is a parsing gap, not a withheld one.
+func undatedIR(r record43) bool {
+	if r.fields["expire-date"] != "" {
+		return false
+	}
+	for _, line := range strings.Split(r.body, "\n") {
+		k, v, _ := strings.Cut(line, ":")
+		v = strings.ToLower(v)
+		if label(k) == "remarks" && (strings.Contains(v, "hidden by the domain holder") || strings.Contains(v, "confidential")) {
+			return true
+		}
+	}
+	return r.fields["nserver"] != ""
 }
 
 func untilCancelled(r record43) bool {
@@ -265,7 +282,7 @@ func parseRecord(s, d string) Result {
 	switch {
 	case has("requests of this client are not permitted", "ip address used to perform the query is not authorised", "ip address used to perform the query is not authorized", "access denied"):
 		return Result{Code: "other"}
-	case has("limit exceeded", "query rate", "too many requests", "try again later", "rate limit"):
+	case has("limit exceeded", "query rate", "too many requests", "try again later", "rate limit"), intervalNotice(text) > 0:
 		return Result{Code: "rate_limited"}
 	case has("no match", "not found", "no entries found", "no data found", "no object found", "domain available", "status: free",
 		"status: available", "nothing found", "no data was found", "no such domain", "object_not_found", "has not been registered",

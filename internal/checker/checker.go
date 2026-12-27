@@ -9,6 +9,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -49,10 +50,21 @@ type Checker struct {
 	mu        sync.Mutex
 	servers   map[string]record
 	query     func(context.Context, string, string) (string, error)
+	resolve   func(context.Context, string) ([]netip.Addr, error)
+
+	bootstrapURL string
+	bases        map[string]string // RDAP services by TLD, replaced as a whole
+	basesUntil   time.Time
+	rdapUntil    map[string]time.Time // RDAP cooldowns by host
+	registrars   map[string]registrarEntry
 }
 
 func New() *Checker {
-	c := &Checker{base: "https://rdap.org/domain", direct: directRDAP(), client: ssrf.Client(), dial: ssrf.DialContext, servers: map[string]record{}}
+	c := &Checker{
+		base: redirectorBase, bootstrapURL: ianaBootstrap, direct: directRDAP(),
+		client: ssrf.Client(), dial: ssrf.DialContext, resolve: ssrf.Resolve,
+		servers: map[string]record{}, rdapUntil: map[string]time.Time{}, registrars: map[string]registrarEntry{},
+	}
 	c.query = c.lookup
 	return c
 }
@@ -77,10 +89,11 @@ var (
 	errNoWHOIS = errors.New("registry has no WHOIS service")
 )
 
+// read returns the bytes received so far along with a connection error.
 func read(r io.Reader, limit int64) ([]byte, error) {
 	b, e := io.ReadAll(io.LimitReader(r, limit+1))
 	if e != nil {
-		return nil, e
+		return b, e
 	}
 	if int64(len(b)) > limit {
 		return nil, errLimit
@@ -123,7 +136,7 @@ type rdapAnswer int
 const (
 	rdapInconclusive rdapAnswer = iota
 	rdapRegistered
-	rdapAbsent // the registry itself, not the bootstrap service, said 404
+	rdapAbsent // the registry itself, not the redirecting service, said 404
 )
 
 type rdapEntity struct {
@@ -176,9 +189,10 @@ func (e rdapEntity) name() string {
 
 func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	r := Result{Source: "rdap", Code: "parse"}
-	base := c.direct[tld(d)]
+	base, authoritative := c.rdapBase(ctx, tld(d))
 	if base == "" {
-		base = c.base
+		r.Code = "not_found"
+		return r, rdapInconclusive
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", base+"/"+d, nil)
 	if e != nil {
@@ -186,7 +200,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	}
 	req.Header.Set("Accept", "application/rdap+json, application/json")
 	req.Header.Set("User-Agent", "GeekDomainWatch/1.0")
-	resp, e := c.client.Do(req)
+	resp, e := c.rdapGet(req)
 	if e != nil {
 		r.Code = classify(e, "network")
 		return r, rdapInconclusive
@@ -200,7 +214,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	case 404:
 		r.Code = "not_found"
 		// The parent registry does not know names in separately run zones.
-		if resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
+		if (authoritative || resp.Request.URL.Host != req.URL.Host) && zoneWHOIS(d) == "" {
 			return r, rdapAbsent
 		}
 		return r, rdapInconclusive

@@ -52,3 +52,14 @@ func TestPinnedDualStack(t *testing.T) {
 		t.Fatal(seen)
 	}
 }
+
+func TestResolveRejectsPrivateAddresses(t *testing.T) {
+	for _, s := range []string{"127.0.0.1", "::1", "::ffff:10.0.0.1", "169.254.169.254"} {
+		if ips, e := Resolve(context.Background(), s); !errors.Is(e, ErrBlocked) || ips != nil {
+			t.Fatal(s, ips, e)
+		}
+	}
+	if ips, e := Resolve(context.Background(), "::ffff:8.8.8.8"); e != nil || len(ips) != 1 || ips[0].String() != "8.8.8.8" {
+		t.Fatal(ips, e)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,24 @@ type gate struct {
 }
 
 var rateLimited = errors.New("rate_limited")
+
+// whoisInterval lists registries that ask for more than the usual pause.
+var whoisInterval = map[string]time.Duration{
+	"whois.hkirc.hk": 11 * time.Second, // "at least 10-second"
+}
+
+var intervalRule = regexp.MustCompile(`(?i)maintain\s+at\s+least\s+(?:an?\s+)?(\d{1,2})[\s-]*sec`)
+
+// intervalNotice returns the pause demanded by a reply that only complains
+// about the pace of queries, as opposed to an exhausted quota.
+func intervalNotice(s string) time.Duration {
+	m := intervalRule.FindStringSubmatch(s)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return time.Duration(n+1) * time.Second
+}
 
 // Serialize requests to a given WHOIS service, including referrals. Different
 // registries remain independent. Cancellation must interrupt both waits.
@@ -67,39 +86,41 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 	if time.Now().Before(g.blocked) {
 		return "", rateLimited
 	}
-	if wait := time.Until(g.next); wait > 0 {
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return "", ctx.Err()
-		}
-	}
-	g.next = time.Now().Add(2 * time.Second)
-	s, e := c.exchangeHost(ctx, host, q)
+	interval := max(2*time.Second, whoisInterval[host])
 	name, _, _ := strings.Cut(q, "/")
-	if e == nil && parseRecord(s, name).Code == "rate_limited" {
+	for attempt := 0; ; attempt++ {
+		if wait := time.Until(g.next); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		s, e := c.exchangeHost(ctx, host, q)
+		// Counted from the end: a failover may have sent the query late.
+		g.next = time.Now().Add(interval)
+		if e != nil || parseRecord(s, name).Code != "rate_limited" {
+			return s, e
+		}
+		// Callers postpone a limited check for hours, so honor a short pause
+		// here and ask once more.
+		if pause := intervalNotice(s); pause > 0 {
+			g.next = time.Now().Add(max(interval, pause))
+			if attempt == 0 {
+				continue
+			}
+			return "", rateLimited
+		}
 		g.blocked = time.Now().Add(12 * time.Hour)
 		if c.backoff != nil && c.backoff.SetMeta(key, strconv.FormatInt(g.blocked.Unix(), 10)) != nil {
 			slog.Error("could not persist WHOIS cooldown")
 		}
 		return "", rateLimited
 	}
-	return s, e
 }
 
 func (c *Checker) registry(ctx context.Context, tld string) (string, error) {
-	res := c.discovery.DoChan(tld, func() (any, error) {
-		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		return c.resolveRegistry(lookupCtx, tld)
+	return await(ctx, &c.discovery, tld, 10*time.Second, func(ctx context.Context) (string, error) {
+		return c.resolveRegistry(ctx, tld)
 	})
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case v := <-res:
-		if v.Err != nil {
-			return "", v.Err
-		}
-		return v.Val.(string), nil
-	}
 }

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,16 +14,78 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
+// maxWHOISAddresses bounds how many addresses of one server a query may reach.
+const maxWHOISAddresses = 3
+
+// exchangeHost queries a server and, if it hangs up without a single byte,
+// its other addresses. HKIRC publishes one that resets every connection.
 func (c *Checker) exchangeHost(ctx context.Context, host, q string) (string, error) {
+	s, peer, e := c.exchangeAddr(ctx, host, q)
+	if !peer.connected || !hungUp(s, e) || ctx.Err() != nil {
+		return s, e
+	}
+	// Dialing the validated addresses instead of the name keeps a changed DNS
+	// answer from redirecting the query; the dialer checks them once more.
+	addrs, resolveErr := c.resolve(ctx, host)
+	if resolveErr != nil {
+		return s, e
+	}
+	for _, a := range alternatives(addrs, peer.addr) {
+		if other, _, otherErr := c.exchangeAddr(ctx, a.String(), q); otherErr == nil && other != "" {
+			return other, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	return s, e
+}
+
+// hungUp reports a connection closed or reset before any data arrived.
+func hungUp(s string, e error) bool {
+	var n net.Error
+	return s == "" && !errors.Is(e, errLimit) && !(errors.As(e, &n) && n.Timeout())
+}
+
+// alternatives puts the family that just connected first: the other one may
+// not be routed at all.
+func alternatives(addrs []netip.Addr, used netip.Addr) []netip.Addr {
+	var same, other []netip.Addr
+	for _, a := range addrs {
+		a = a.Unmap()
+		if a == used || slices.Contains(same, a) || slices.Contains(other, a) {
+			continue
+		}
+		if a.Is4() == used.Is4() {
+			same = append(same, a)
+		} else {
+			other = append(other, a)
+		}
+	}
+	same = append(same, other...)
+	return same[:min(len(same), maxWHOISAddresses-1)]
+}
+
+type whoisPeer struct {
+	connected bool
+	addr      netip.Addr
+}
+
+func (c *Checker) exchangeAddr(ctx context.Context, host, q string) (string, whoisPeer, error) {
 	connect, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, e := c.dial(connect, "tcp", net.JoinHostPort(host, "43"))
 	if e != nil {
-		return "", e
+		return "", whoisPeer{}, e
+	}
+	peer := whoisPeer{connected: true}
+	if a, e := netip.ParseAddrPort(conn.RemoteAddr().String()); e == nil {
+		peer.addr = a.Addr().Unmap()
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	return exchange(conn, q, 8*time.Second)
+	s, e := exchange(conn, q, 8*time.Second)
+	return s, peer, e
 }
 
 func exchange(conn net.Conn, q string, timeout time.Duration) (string, error) {
@@ -169,6 +233,7 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 		return Result{Code: classify(e, "network")}, true
 	}
 	r := parseRecord(s, d)
+	r.Registrar = c.registrarOrg(ctx, host, r.Registrar)
 	if r.Code != "no_expiry" {
 		return r, true
 	}

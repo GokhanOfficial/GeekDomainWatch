@@ -125,7 +125,7 @@ func TestUnpublishedExpiryNeedsConfirmedRegistration(t *testing.T) {
 	}
 	for _, tc := range []struct{ domain, body, code string }{
 		{"example.com", "Domain Name: example.com\nRegistrar: Example\n", "no_expiry"},
-		{"example.ir", "domain: example.ir\nnserver: ns1.example.com\n", "no_expiry"},
+		{"example.ir", "domain: example.ir\n", "no_expiry"},
 		{"example.de", "Domain: example.de\nStatus: invalid\n", "no_expiry"},
 		{"example.de", "Domain: example.de\n", "no_expiry"},
 		{"example.nl", "Domain name: example.nl\nStatus: in quarantine\nRegistrar:\n   Example NL\n", "no_expiry"},
