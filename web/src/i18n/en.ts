@@ -202,6 +202,7 @@ export const en: Dictionary = {
       "Enter an expiry date or registrar manually when the registry withholds or misses it. Manual dates drive alerts; clear a field and save to return to automatic values.",
     manualExpiry: "Manual expiry date",
     manualExpiryHint: "Evaluated as a calendar day in your account time zone.",
+    manualExpiryInvalid: "Enter a complete, valid date.",
     manualRegistrar: "Manual registrar",
     manualRegistrarHint: "Leave empty to use the registrar from the registry.",
     manualRegistrarPlaceholder: "e.g. Example Registrar…",

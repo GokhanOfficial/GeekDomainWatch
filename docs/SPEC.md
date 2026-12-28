@@ -28,7 +28,7 @@
   - `internal/auth` — Session middleware, `RequireAuth`, `RequireAdmin`, CSRF (`HMAC-SHA256(csrfKey, sessionID)` + `Origin`/`Sec-Fetch-Site`), trusted `X-Real-IP` extraction, rate limiter
   - `internal/ssrf` — Strict IPv4/IPv6 public-IP validation & custom `DialContext` + safe HTTP transport
   - `internal/domain` — URL/host normalization, IDN punycode (`golang.org/x/net/idna`), ICANN PSL (`golang.org/x/net/publicsuffix`), subdomain validation, threshold day normalization
-  - `internal/checker` — RDAP (`https://rdap.org/domain/{domain}`) → WHOIS (IANA discovery + TTL cache + thin-WHOIS referral + flexible date parser incl. TRABIS) & SSL (`tls` `InsecureSkipVerify` for inspection + `x509.Verify` for `chain_trusted` + SAN/CN wildcard check + custom port + IPv4/IPv6 non-starving dial)
+  - `internal/checker` — Direct IANA RDAP bootstrap (`data.iana.org/rdap/dns.json` 24h cache + direct `.ch`/`.li` RDAP + per-host `Retry-After` backoff) → WHOIS (IANA discovery + TTL cache + multi-IP failover + thin-WHOIS referral + cached registrar handle lookup + ccTLD date/registrar/withheld parsers) & SSL (`tls` `InsecureSkipVerify` for inspection + `x509.Verify` for `chain_trusted` + SAN/CN wildcard check + custom port + IPv4/IPv6 non-starving dial)
   - `internal/notify` — Threshold catch-up planner (`select_thresholds`, `expiry_day` dedup, channel-isolated outbox), HTML/text digest formatters
   - `internal/telegram` — Dynamic `BotManager` (hot-reload from DB config, `getMe`, long-polling `/start link_<token>` handler, non-link redirect reply, `sendMessage` chunking, 403 blocked / 429 retry_after, token redaction)
   - `internal/email` — SMTP sender (`smtps` 465 / `starttls` 587 / `none`), multipart HTML+text digest & verification emails, admin test email
@@ -120,6 +120,8 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
    - `custom_domain_days_json TEXT` (nullable; null = inherit user default)
    - `custom_ssl_days_json TEXT` (nullable; null = inherit user default)
    - `notes TEXT NOT NULL DEFAULT ''` (max 500 chars)
+   - `manual_registrar TEXT`, `manual_expiry_date TEXT` (nullable user overrides; `YYYY-MM-DD`)
+   - `manual_expires_at INTEGER` (end of `manual_expiry_date` in the account's timezone; recomputed when that changes)
    - `created_at INTEGER NOT NULL`
    - `UNIQUE(user_id, name)`
    - Index: `idx_domains_due(next_check_at)`
@@ -203,35 +205,35 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
 
 ### Domain Lookup Flow
 1. Normalize input (`domain.ParseInput`): strip scheme/userinfo/path/query/fragment/port/trailing dot, lowercase, IDN punycode (`idna.Lookup.ToASCII`), validate labels (`<=63`, total `<=253`, no leading/trailing `-`, reject IPv4/IPv6), resolve the registrable domain with the Public Suffix List (PSL) and require a recognized top-level domain. For private suffixes without a supported registry endpoint, skip RDAP and WHOIS, report source `psl` with null expiry and no error, and continue SSL monitoring.
-2. **RDAP (`https://rdap.org/domain/{domain}`):** 10s timeout, 1 MB response cap, SSRF-guarded HTTP transport (max 5 redirects, each hop SSRF-guarded). Parse `events` for `expiration`/`expiry` and optional registrar `entities`.
+2. **RDAP (Direct IANA Bootstrap `https://data.iana.org/rdap/dns.json` + Registry Overrides):** Resolve endpoints in order: zone-specific 2LD RDAP (CentralNic zones), RDAP-only registries (`.ch`/`.li`), IANA RFC 9224 bootstrap (cached 24h, 5m retry on failure, preserving last valid copy), and known unlisted official ccTLD RDAP endpoints (with WHOIS fallback on error; falling back to `https://rdap.org/domain/{domain}` only if bootstrap never loaded). 10s timeout, 1 MB response cap, SSRF-guarded HTTP transport (max 5 redirects, each hop SSRF-guarded), and per-host `Retry-After` cooldowns. Parse `events` (`expiration`/`expiry`, with `registrar expiration`/`soft expiration` fallback), `entities` (jCard and JSContact), and `redacted` / policy-withheld registries (`unpublished`).
 3. **WHOIS Fallback:** Triggered whenever RDAP returns `NoExpiry`, `RateLimited` (429), `NotFound`, `Timeout`, `Network`, `Parse`, or `Other`.
    - Resolve TLD WHOIS host via `whois.iana.org:43` (cached in memory with 24h TTL, validated hostname).
    - Query port 43 over SSRF-guarded TCP (`connect=5s`, `rw=8s`, max 256 KB). If read times out before EOF, treat as `timeout` (never treat truncated partial read as `no_expiry`).
    - If registry response lacks an expiry field and contains `Registrar WHOIS Server:` / `Whois Server:` / `refer:` pointing to a different valid hostname, perform at most 1 SSRF-guarded referral hop.
    - Parse expiry with priority-ordered keys (normalizing TRABIS dot padding like `Expires on..............:`) and flexible date parser (`RFC3339`, `UTC`/`GMT`, `2028-Sep-13.`, `YYYY-MM-DD`, `YYYY.MM.DD`, `DD.MM.YYYY`, `DD-Mon-YYYY`, etc.).
    - For TRABIS, read `Organization Name` only within the `** Registrar:` section when the inline registrar is blank.
-   - Detect text rate-limit (`limit exceeded`, `query rate`, `too many requests`, `try again later`) and not-found phrases.
+   - Detect text rate-limit (`limit exceeded`, `query rate exceeded`, `too many requests`, `try again later`, …) and not-found phrases. Not-found wins, and `%`/`#` comment lines count as a limit only if the reply has nothing else.
 
 ### SSL Lookup Flow
 1. Resolve host IPs via SSRF guard (reject all private/reserved IPv4 & IPv6 CIDRs).
 2. Dial `host:port` using a dual-stack strategy that gives IPv4 a fair budget even if IPv6 is unreachable (e.g., interleave IPv4/IPv6 or split per-attempt connect timeout 4s with total 12s, preferring IPv4 fallback if first IPv6 fails).
-3. Perform TLS handshake with `ServerName: host`, `InsecureSkipVerify: true`, `MinVersion: tls.VersionTLS12` (fallback to inspectable TLS if needed) so expired/self-signed certs still yield `not_after`, `issuer`, and `cert_covers_host` (SAN `DNSNames` with single-level wildcard `*.example.com` or Subject CN fallback if SAN is empty).
+3. Perform TLS handshake with `ServerName: host`, `InsecureSkipVerify: true`, `MinVersion: tls.VersionTLS10` and full inspectable cipher suites (inspection only, no sensitive payload) so expired, self-signed, or legacy-TLS certs still yield `not_after`, `issuer`, and `cert_covers_host` (SAN `DNSNames` with single-level wildcard `*.example.com` or Subject CN fallback if SAN is empty).
 4. Separately verify trust chain (`leaf.Verify` with received intermediates against system roots) → `chain_trusted` (`true`/`false`).
 
 ### Worker Scheduling & Notification Planning
-- **Concurrency:** `WORKER_CONCURRENCY` goroutines consuming prioritized manual checks + scheduled due checks.
+- **Concurrency:** `WORKER_CONCURRENCY` goroutines consuming prioritized manual checks + scheduled due checks. At most one registration job per TLD, one worker is kept free for SSL if there are several, and each job is limited to 60s.
 - **Transient Error Preservation:** On error, preserve existing `expires_at`, `registrar`, `cert_covers_host`, `chain_trusted`; increment `fail_count`; record `last_error`; write `check_logs`.
 - **Next Check Backoff:**
   - Success: `now + check_interval_hours*3600 + rand(0..3600)`
   - `not_found` / `no_expiry`: `+24h`
-  - `rate_limited`: `+12h`
+  - `rate_limited`: the announced `Retry-After` (at least 60s, plus jitter), `+12h` for an exhausted WHOIS quota
   - Other errors: fail 1 → `+1h`, fail 2 → `+clamp(fail_retry_hours, 1, 24)h`, fail 3+ → `+24h`
 - **Expiry Renewal Cleanup:** When `new_expiry_day != old_expiry_day`, delete `pending` notifications for that `subject_key`.
 - **Threshold Selection (`select_thresholds`):**
   - `remaining_days = ceil((expires_at - now) / 86400)` clamped to `>= 0`.
   - Candidate list = active thresholds (`1..=365`, plus `0` if `remaining_days == 0`).
   - For each enabled channel (`telegram` if `telegram_enabled && telegram_chat_id != NULL && !telegram_blocked`, `email` if `email_enabled && verifiedEmail != ""`):
-    - Find already recorded thresholds for `(subject_key, expiry_day, channel)`.
+    - Find already recorded thresholds for `(subject_key, channel)` within `abs(expires_at - expiry) < 2*86400` for domains (prevents duplicate alerts from timezone changes or RDAP↔WHOIS 1-day drift while keeping renewals distinct) and by exact `expiry_day` for SSL targets.
     - Among candidate thresholds with `remaining_days <= t` that are strictly smaller than the minimum already-recorded threshold (if any):
       - Insert the **smallest** such candidate as `pending`.
       - Insert any larger skipped candidates as `skipped` (catch-up without spam).
@@ -287,7 +289,7 @@ Common auth errors:
   - Body (partial): `{"notify_paused":false,"custom_domain_days":[90,30,7,1],"custom_ssl_days":null,"notes":"..."}` (`null` clears custom override to inherit user default; non-null array validates `1..=365`, unique, `1..=12` items). Updating thresholds cleans removed pending notifications.
 - `DELETE /api/v1/domains/{id}` (CSRF) → `204`
 - `POST /api/v1/domains/{id}/check` (CSRF)
-  - Triggers immediate async check for domain + all SSL targets. 60s per-domain cooldown (`429` with `retry_after_secs`). Returns `202 {"status":"queued"}`.
+  - Triggers immediate async check for domain + all SSL targets. 60s per-domain cooldown (`429` with `retry_after_secs`). While the registry is rate limited, only the SSL targets are queued. Returns `202 {"status":"queued"}`.
 - `POST /api/v1/domains/{id}/targets` (CSRF)
   - Body: `{"host":"api.example.com","port":443}` — validates host is domain or subdomain of domain, enforces `target_limit`, inserts and queues immediate SSL check. Returns `201`.
 - `DELETE /api/v1/domains/{id}/targets/{targetId}` (CSRF)

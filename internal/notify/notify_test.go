@@ -159,3 +159,98 @@ func TestManualExpiryDrivesReminders(t *testing.T) {
 		t.Fatal(row, err)
 	}
 }
+
+// A new time zone or another source moves the same expiry by a day.
+func TestShiftedDayDoesNotRepeatReminders(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.User("u", "a@example.com", true, "")
+	s.Exec("UPDATE user_notification_settings SET email_enabled=1")
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	expiry := now + 5*86400
+	s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u','example.com',?,1,1)", expiry)
+	plan := func(at, expiry int64, want int) {
+		t.Helper()
+		if _, err := s.Exec("UPDATE domains SET expires_at=?", expiry); err != nil {
+			t.Fatal(err)
+		}
+		if err := Plan(s, at); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := s.QueryRow("SELECT count(*) FROM notifications WHERE status='pending'").Scan(&n); err != nil || n != want {
+			t.Fatal(n, want, err)
+		}
+	}
+	plan(now, expiry, 1)
+	// Not sent yet: the reminder moves along instead of getting lost.
+	plan(now, expiry-86400, 1)
+	plan(now, expiry, 1)
+	s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	plan(now, expiry-86400, 0)
+	plan(now, expiry+86400, 0)
+	plan(now, expiry+3*3600, 0)
+	// The next threshold is still due, and so is everything after a renewal.
+	plan(now+4*86400, expiry-3600, 1)
+	s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	plan(now+365*86400, expiry+365*86400, 1)
+
+	// SSL certificates use immutable UTC NotAfter, so short-lived (<48h)
+	// renewals still get their own reminders on a new UTC expiry_day.
+	if _, err := s.Exec("INSERT INTO ssl_targets(domain_id,host,port,expires_at,created_at,next_check_at) VALUES(1,'example.com',443,?,1,1)", now+86400); err != nil {
+		t.Fatal(err)
+	}
+	if err := Plan(s, now); err != nil {
+		t.Fatal(err)
+	}
+	s.Exec("UPDATE notifications SET status='sent' WHERE kind='ssl' AND status='pending'")
+	if _, err := s.Exec("UPDATE ssl_targets SET expires_at=?", now+2*86400); err != nil {
+		t.Fatal(err)
+	}
+	if err := Plan(s, now+86400); err != nil {
+		t.Fatal(err)
+	}
+	var sslPending int
+	if err := s.QueryRow("SELECT count(*) FROM notifications WHERE kind='ssl' AND status='pending'").Scan(&sslPending); err != nil || sslPending != 1 {
+		t.Fatal(sslPending, err)
+	}
+}
+
+func TestPrunedRemindersAreNotRepeated(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.User("u", "a@example.com", true, "")
+	s.Exec("UPDATE user_notification_settings SET email_enabled=1")
+	now := time.Now().Unix()
+	for name, age := range map[string]int64{"old.example": 91, "recent.example": 80} {
+		if _, err := s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u',?,?,1,1)", name, now-age*86400); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The renewed date falls on the same day as the pruned reminder's, but
+	// a little inside the 90 days.
+	pruned := now - 90*86400 - 1
+	same := pruned - pruned%86400 + 86399
+	s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u','edge.example',?,1,1)", same)
+	id := int64(3)
+	s.Exec("INSERT INTO notifications(user_id,domain_id,kind,channel,subject_key,expiry_day,expires_at,threshold_days,status,next_attempt_at,created_at) VALUES('u',?,'domain','email',?,?,?,0,'sent',0,1)", id, Subject(id, 0), Day(pruned), pruned)
+	for range 2 {
+		if err := s.Prune(); err != nil {
+			t.Fatal(err)
+		}
+		if err := Plan(s, now); err != nil {
+			t.Fatal(err)
+		}
+		s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	}
+	rows, err := db.Rows(s, "SELECT DISTINCT d.name FROM notifications n JOIN domains d ON d.id=n.domain_id")
+	if err != nil || len(rows) != 1 || rows[0].String("name") != "recent.example" {
+		t.Fatal(rows, err)
+	}
+}

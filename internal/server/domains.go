@@ -81,14 +81,6 @@ func viewTarget(t db.Row, now int64) targetView {
 	}
 }
 
-func profileZone(profile db.Row) *time.Location {
-	loc, err := time.LoadLocation(profile.String("timezone"))
-	if err != nil {
-		return time.UTC
-	}
-	return loc
-}
-
 func viewDomain(d db.Row, targets []db.Row, profile db.Row, now int64) domainView {
 	v := domainView{
 		ID: d.Int("id"), Name: d.String("name"), Registrar: d.String("registrar"),
@@ -99,9 +91,10 @@ func viewDomain(d db.Row, targets []db.Row, profile db.Row, now int64) domainVie
 		Notes: d.String("notes"), CreatedAt: d.Int("created_at"), Targets: []targetView{},
 	}
 	if stamp, ok := d["manual_expires_at"].(int64); ok {
-		date := time.Unix(stamp, 0).In(profileZone(profile)).Format(time.DateOnly)
-		v.ManualExpiry = &date
 		v.ExpiresAt, v.RemainingDays, v.ExpirySource = stamp, remaining(stamp, now), "manual"
+	}
+	if date, ok := d["manual_expiry_date"].(string); ok {
+		v.ManualExpiry = &date
 	}
 	if name, ok := d["manual_registrar"].(string); ok {
 		v.ManualRegistrar, v.Registrar = name, name
@@ -432,15 +425,14 @@ func (a *api) updateDomain(w http.ResponseWriter, r *http.Request, c *caller) {
 		invalid(w, "Invalid notes or pause flag")
 		return
 	}
-	var expiry, registrar any
+	var expiry *string
+	var registrar any
 	if in.ManualExpiry.Set && !in.ManualExpiry.Null {
-		date, err := time.ParseInLocation(time.DateOnly, in.ManualExpiry.V, profileZone(c.profile))
-		if err != nil || date.Year() < 1970 || date.Format(time.DateOnly) != in.ManualExpiry.V {
+		if _, err := db.EndOfDay(in.ManualExpiry.V, time.UTC); err != nil {
 			invalid(w, "Invalid expiry date")
 			return
 		}
-		// Calendar day in the account's timezone, including DST transitions.
-		expiry = date.AddDate(0, 0, 1).Add(-time.Second).Unix()
+		expiry = &in.ManualExpiry.V
 	}
 	if in.ManualRegistrar.Set && !in.ManualRegistrar.Null {
 		name := strings.TrimSpace(in.ManualRegistrar.V)
@@ -475,12 +467,7 @@ func (a *api) updateDomain(w http.ResponseWriter, r *http.Request, c *caller) {
 	if in.ManualExpiry.Set || in.ManualRegistrar.Set {
 		e = a.Store.Tx(func(tx *sql.Tx) error {
 			if in.ManualExpiry.Set {
-				if _, err := tx.Exec("UPDATE domains SET manual_expires_at=? WHERE id=? AND user_id=?", expiry, id, c.id); err != nil {
-					return err
-				}
-				// Changing the effective date invalidates only pending domain reminders.
-				if _, err := tx.Exec(`DELETE FROM notifications WHERE domain_id=? AND user_id=? AND kind='domain' AND status='pending'
-					AND expires_at IS NOT (SELECT coalesce(manual_expires_at,expires_at) FROM domains WHERE id=? AND user_id=?)`, id, c.id, id, c.id); err != nil {
+				if err := db.SetManualExpiry(tx, c.id, id, expiry); err != nil {
 					return err
 				}
 			}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,46 @@ type gate struct {
 }
 
 var rateLimited = errors.New("rate_limited")
+
+// pausedError is a rateLimited error with a known end.
+type pausedError struct{ wait time.Duration }
+
+func (pausedError) Error() string { return rateLimited.Error() }
+
+func (pausedError) Is(target error) bool { return target == rateLimited }
+
+// retrySeconds returns the seconds until a refused request may be repeated, or
+// zero if the error does not tell.
+func retrySeconds(e error) int64 {
+	var p pausedError
+	if !errors.As(e, &p) {
+		return 0
+	}
+	return ceilSeconds(p.wait)
+}
+
+func ceilSeconds(d time.Duration) int64 { return int64((d + time.Second - 1) / time.Second) }
+
+// Longer pauses are reported to the caller instead of being waited out.
+const maxIntervalWait = 15 * time.Second
+
+// whoisInterval lists registries that ask for more than the usual pause.
+var whoisInterval = map[string]time.Duration{
+	"whois.hkirc.hk": 11 * time.Second, // "at least 10-second"
+}
+
+var intervalRule = regexp.MustCompile(`(?i)maintain\s+at\s+least\s+(?:an?\s+)?(\d{1,2})[\s-]*sec`)
+
+// intervalNotice returns the pause demanded by a reply that only complains
+// about the pace of queries, as opposed to an exhausted quota.
+func intervalNotice(s string) time.Duration {
+	m := intervalRule.FindStringSubmatch(s)
+	if m == nil {
+		return 0
+	}
+	n, _ := strconv.Atoi(m[1])
+	return time.Duration(n+1) * time.Second
+}
 
 // Serialize requests to a given WHOIS service, including referrals. Different
 // registries remain independent. Cancellation must interrupt both waits.
@@ -64,42 +105,60 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 		g.blocked = time.Unix(until, 0)
 		g.loaded = true
 	}
-	if time.Now().Before(g.blocked) {
-		return "", rateLimited
+	// Without the remainder the worker would add a whole new quota pause.
+	if wait := time.Until(g.blocked); wait > 0 {
+		return "", pausedError{wait}
 	}
-	if wait := time.Until(g.next); wait > 0 {
-		select {
-		case <-time.After(wait):
-		case <-ctx.Done():
-			return "", ctx.Err()
+	interval := max(2*time.Second, whoisInterval[host])
+	// Queries may carry flags before the name and a "/e" after it.
+	name, _, _ := strings.Cut(q[strings.LastIndexByte(q, ' ')+1:], "/")
+	for attempt := 0; ; attempt++ {
+		if wait := time.Until(g.next); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
 		}
-	}
-	g.next = time.Now().Add(2 * time.Second)
-	s, e := c.exchangeHost(ctx, host, q)
-	name, _, _ := strings.Cut(q, "/")
-	if e == nil && parseRecord(s, name).Code == "rate_limited" {
+		s, e := c.exchangeHost(ctx, host, q)
+		// Counted from the end: a failover may have sent the query late.
+		g.next = time.Now().Add(interval)
+		if e != nil || answered(host, s) || parseRecord(s, name).Code != "rate_limited" {
+			return s, e
+		}
+		// Callers postpone a limited check for hours, so honor a short pause
+		// here and ask once more.
+		if pause := intervalNotice(s); pause > 0 {
+			if pause > maxIntervalWait {
+				g.blocked = time.Now().Add(pause)
+				return "", pausedError{pause}
+			}
+			g.next = time.Now().Add(max(interval, pause))
+			if attempt == 0 {
+				continue
+			}
+			return "", pausedError{pause}
+		}
 		g.blocked = time.Now().Add(12 * time.Hour)
 		if c.backoff != nil && c.backoff.SetMeta(key, strconv.FormatInt(g.blocked.Unix(), 10)) != nil {
 			slog.Error("could not persist WHOIS cooldown")
 		}
 		return "", rateLimited
 	}
-	return s, e
+}
+
+// answered recognizes replies that are no domain records but did deliver what
+// was asked for: an IANA referral or a registrar object.
+func answered(host, s string) bool {
+	if host == ianaWHOIS {
+		return referral(s, "whois", "refer") != ""
+	}
+	f := fields(s)
+	return f["org"] != "" && (f["nic-hdl"] != "" || f["registrar"] != "")
 }
 
 func (c *Checker) registry(ctx context.Context, tld string) (string, error) {
-	res := c.discovery.DoChan(tld, func() (any, error) {
-		lookupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer cancel()
-		return c.resolveRegistry(lookupCtx, tld)
+	return await(ctx, &c.discovery, tld, registryTimeout, func(ctx context.Context) (string, error) {
+		return c.resolveRegistry(ctx, tld)
 	})
-	select {
-	case <-ctx.Done():
-		return "", ctx.Err()
-	case v := <-res:
-		if v.Err != nil {
-			return "", v.Err
-		}
-		return v.Val.(string), nil
-	}
 }

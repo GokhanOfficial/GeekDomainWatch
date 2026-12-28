@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -24,19 +25,24 @@ type sslMemo struct {
 	until time.Time
 }
 
+// jobTimeout bounds one check, so an unresponsive registry cannot hold a worker.
+const jobTimeout = time.Minute
+
 type Worker struct {
-	s        *db.Store
-	scanner  Scanner
-	n        int
-	send     notify.Sender
-	wake     chan struct{}
-	mu       sync.Mutex
-	busy     map[string]bool
-	sslCache map[string]sslMemo
+	s          *db.Store
+	scanner    Scanner
+	n          int
+	send       notify.Sender
+	wake       chan struct{}
+	jobTimeout time.Duration
+	mu         sync.Mutex
+	busy       map[string]bool
+	domainJobs int // busy keys that are registrations
+	sslCache   map[string]sslMemo
 }
 
 func New(s *db.Store, c Scanner, n int, send notify.Sender) *Worker {
-	return &Worker{s: s, scanner: c, n: n, send: send, wake: make(chan struct{}, n), busy: map[string]bool{}, sslCache: map[string]sslMemo{}}
+	return &Worker{s: s, scanner: c, n: n, send: send, wake: make(chan struct{}, n), jobTimeout: jobTimeout, busy: map[string]bool{}, sslCache: map[string]sslMemo{}}
 }
 
 func (w *Worker) signal() {
@@ -61,6 +67,9 @@ func (w *Worker) Queue(uid string, d, target int64) error {
 				return e
 			}
 			if e := cooldown(row); e != nil {
+				if row.String("last_error") == "rate_limited" {
+					return queueTargets(tx, d, e)
+				}
 				return e
 			}
 			if _, e := tx.Exec("UPDATE domains SET next_check_at=0 WHERE id=? AND user_id=?", d, uid); e != nil {
@@ -138,26 +147,65 @@ func (w *Worker) Run(ctx context.Context) {
 	}
 }
 
+const registrationKey = "registration:"
+
+// claim picks the most urgent due check that may run now. Registries answer one
+// query at a time, so each TLD gets a single registration job, and one worker
+// is kept free of them: slow registries must not hold up certificate checks.
 func (w *Worker) claim() (db.Row, string) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	jobs, e := db.Rows(w.s, `SELECT d.id domain_id,NULL target_id,d.name host,0 port,d.next_check_at due FROM domains d JOIN users u ON d.user_id=u.kratos_id WHERE d.next_check_at<=unixepoch() AND u.disabled_at IS NULL
- UNION ALL SELECT d.id,t.id,t.host,t.port,t.next_check_at FROM ssl_targets t JOIN domains d ON t.domain_id=d.id JOIN users u ON d.user_id=u.kratos_id WHERE t.next_check_at<=unixepoch() AND u.disabled_at IS NULL ORDER BY due LIMIT ?`, max(32, w.n*8))
-	if e != nil {
-		slog.Error("reading due checks failed")
-		return nil, ""
-	}
-	for _, v := range jobs {
-		key := notify.Subject(v.Int("domain_id"), v.Int("target_id"))
-		if v["target_id"] == nil {
-			key = "registration:" + v.String("host")
-		}
-		if !w.busy[key] {
+	// Unlimited, but read only up to the first match. A fixed window could be
+	// filled by a single busy TLD.
+	rows, e := w.s.Query(`SELECT d.id domain_id,NULL target_id,d.name host,0 port,d.next_check_at due FROM domains d JOIN users u ON d.user_id=u.kratos_id WHERE ?1 AND d.next_check_at<=unixepoch() AND u.disabled_at IS NULL
+ UNION ALL SELECT d.id,t.id,t.host,t.port,t.next_check_at FROM ssl_targets t JOIN domains d ON t.domain_id=d.id JOIN users u ON d.user_id=u.kratos_id WHERE t.next_check_at<=unixepoch() AND u.disabled_at IS NULL ORDER BY due`, w.domainJobs < max(1, w.n-1))
+	if e == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var domainID, port, due int64
+			var target sql.NullInt64
+			var host string
+			if e = rows.Scan(&domainID, &target, &host, &port, &due); e != nil {
+				break
+			}
+			v := db.Row{"domain_id": domainID, "target_id": nil, "host": host, "port": port, "due": due}
+			key := registrationKey + host[strings.LastIndexByte(host, '.')+1:]
+			if target.Valid {
+				v["target_id"] = target.Int64
+				key = notify.Subject(domainID, target.Int64)
+			}
+			if w.busy[key] {
+				continue
+			}
 			w.busy[key] = true
+			if !target.Valid {
+				w.domainJobs++
+			}
 			return v, key
 		}
+		if e == nil {
+			e = rows.Err()
+		}
+	}
+	if e != nil {
+		slog.Error("reading due checks failed")
 	}
 	return nil, ""
+}
+
+// release frees a claimed key. That may unblock a job which the idle workers
+// passed over, so one of them looks again.
+func (w *Worker) release(key string) {
+	w.mu.Lock()
+	delete(w.busy, key)
+	if strings.HasPrefix(key, registrationKey) {
+		w.domainJobs--
+	}
+	w.mu.Unlock()
+	select {
+	case w.wake <- struct{}{}:
+	default:
+	}
 }
 
 func (w *Worker) runChecks(ctx context.Context) {
@@ -172,22 +220,22 @@ func (w *Worker) runChecks(ctx context.Context) {
 			}
 		}
 		start := time.Now()
+		job, cancel := context.WithTimeout(ctx, w.jobTimeout)
 		var result checker.Result
 		var e error
 		if v["target_id"] == nil {
-			result, e = w.registration(ctx, v)
+			result, e = w.registration(job, v)
 		} else {
-			result = w.checkSSL(ctx, v.String("host"), int(v.Int("port")), v.Int("due") == 0)
+			result = w.checkSSL(job, v.String("host"), int(v.Int("port")), v.Int("due") == 0)
 		}
+		cancel()
 		if ctx.Err() != nil {
 			return
 		}
 		if e == nil {
 			e = w.save(v, notify.Subject(v.Int("domain_id"), v.Int("target_id")), result, time.Since(start))
 		}
-		w.mu.Lock()
-		delete(w.busy, key)
-		w.mu.Unlock()
+		w.release(key)
 		if e != nil {
 			slog.Error("storing result failed")
 			select {
@@ -230,12 +278,15 @@ func (w *Worker) checkSSL(ctx context.Context, host string, port int, manual boo
 	return res
 }
 
-func delay(s db.Settings, code string, fail int64) int64 {
-	switch code {
+func delay(s db.Settings, r checker.Result, fail int64) int64 {
+	switch r.Code {
 	case "":
 		return int64(s.Int("check_interval_hours"))*3600 + rand.Int64N(3601)
 	case "rate_limited":
-		return 43200
+		if r.RetryAfter > 0 {
+			return max(60, r.RetryAfter) + rand.Int64N(31)
+		}
+		return 43200 // an exhausted WHOIS quota
 	case "not_found", "no_expiry":
 		return 86400
 	}
@@ -295,7 +346,7 @@ func (w *Worker) save(v db.Row, key string, r checker.Result, duration time.Dura
 				return e
 			}
 		}
-		next := now + delay(settings, r.Code, fail)
+		next := now + delay(settings, r, fail)
 		if v["cached_at"] != nil {
 			now = v.Int("cached_at")
 			next = v.Int("cached_until")

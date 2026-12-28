@@ -7,8 +7,10 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -29,11 +31,15 @@ type Result struct {
 	Issuer    string `json:"issuer,omitempty"`
 	Covers    bool   `json:"cert_covers_host"`
 	Trusted   bool   `json:"chain_trusted"`
+	// RetryAfter is the seconds until a rate limited check may be repeated, or
+	// zero if only a long standing quota explains the refusal.
+	RetryAfter int64 `json:"-"`
 }
 
 type record struct {
-	host  string
-	until time.Time
+	host    string
+	missing bool // the TLD has no WHOIS service
+	until   time.Time
 }
 
 type Checker struct {
@@ -42,17 +48,30 @@ type Checker struct {
 	clean     time.Time
 	discovery singleflight.Group
 	base      string
-	direct    map[string]string
+	direct    map[string]string // final RDAP services by TLD, without a WHOIS fallback
+	extra     map[string]string // further RDAP services by TLD
+	zones     map[string]string // RDAP services by second-level zone
 	client    *http.Client
 	dial      ssrf.DialFunc
 	roots     *x509.CertPool
 	mu        sync.Mutex
 	servers   map[string]record
 	query     func(context.Context, string, string) (string, error)
+	resolve   func(context.Context, string) ([]netip.Addr, error)
+
+	bootstrapURL string
+	bases        map[string]string // RDAP services by TLD, replaced as a whole
+	basesUntil   time.Time
+	rdapUntil    map[string]time.Time // RDAP cooldowns by host
+	registrars   map[string]registrarEntry
 }
 
 func New() *Checker {
-	c := &Checker{base: "https://rdap.org/domain", direct: directRDAP(), client: ssrf.Client(), dial: ssrf.DialContext, servers: map[string]record{}}
+	c := &Checker{
+		base: redirectorBase, bootstrapURL: ianaBootstrap, direct: directRDAP(), extra: extraRDAP(), zones: zoneRDAP(),
+		client: ssrf.Client(), dial: ssrf.DialContext, resolve: ssrf.Resolve,
+		servers: map[string]record{}, rdapUntil: map[string]time.Time{}, registrars: map[string]registrarEntry{},
+	}
 	c.query = c.lookup
 	return c
 }
@@ -66,10 +85,17 @@ func classify(e error, def string) string {
 		return "blocked"
 	case errors.As(e, &n) && n.Timeout():
 		return "timeout"
-	case errors.Is(e, errLimit), errors.Is(e, errNoWHOIS):
+	case errors.Is(e, errLimit):
 		return "parse"
+	case errors.Is(e, errNoWHOIS):
+		// Nobody publishes a date for this TLD, so retrying soon is no use.
+		return "no_expiry"
 	}
 	return def
+}
+
+func failed(e error) Result {
+	return Result{Code: classify(e, "network"), RetryAfter: retrySeconds(e)}
 }
 
 var (
@@ -77,10 +103,11 @@ var (
 	errNoWHOIS = errors.New("registry has no WHOIS service")
 )
 
+// read returns the bytes received so far along with a connection error.
 func read(r io.Reader, limit int64) ([]byte, error) {
 	b, e := io.ReadAll(io.LimitReader(r, limit+1))
 	if e != nil {
-		return nil, e
+		return b, e
 	}
 	if int64(len(b)) > limit {
 		return nil, errLimit
@@ -103,6 +130,10 @@ func (c *Checker) Domain(ctx context.Context, d string) Result {
 	if w.Registrar == "" && w.Code != "not_found" {
 		w.Registrar = r.Registrar
 	}
+	// RDAP usually recovers long before an exhausted WHOIS quota does.
+	if w.Code == "rate_limited" && r.Code == "rate_limited" && (w.RetryAfter == 0 || r.RetryAfter < w.RetryAfter) {
+		w.RetryAfter = r.RetryAfter
+	}
 	unreachable := !served || w.Code == "network" || w.Code == "timeout"
 	switch {
 	case answer == rdapRegistered && (!served || w.Code == "not_found"):
@@ -123,7 +154,7 @@ type rdapAnswer int
 const (
 	rdapInconclusive rdapAnswer = iota
 	rdapRegistered
-	rdapAbsent // the registry itself, not the bootstrap service, said 404
+	rdapAbsent // the registry itself, not the redirecting service, said 404
 )
 
 type rdapEntity struct {
@@ -176,9 +207,10 @@ func (e rdapEntity) name() string {
 
 func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	r := Result{Source: "rdap", Code: "parse"}
-	base := c.direct[tld(d)]
+	base, authoritative := c.rdapBase(ctx, d)
 	if base == "" {
-		base = c.base
+		r.Code = "not_found"
+		return r, rdapInconclusive
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", base+"/"+d, nil)
 	if e != nil {
@@ -186,9 +218,10 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	}
 	req.Header.Set("Accept", "application/rdap+json, application/json")
 	req.Header.Set("User-Agent", "GeekDomainWatch/1.0")
-	resp, e := c.client.Do(req)
+	resp, e := c.rdapGet(req)
 	if e != nil {
-		r.Code = classify(e, "network")
+		r = failed(e)
+		r.Source = "rdap"
 		return r, rdapInconclusive
 	}
 	defer resp.Body.Close()
@@ -196,11 +229,18 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	case 200:
 	case 429:
 		r.Code = "rate_limited"
+		r.RetryAfter = ceilSeconds(retryAfter(resp.Header.Get("Retry-After"), time.Now()))
 		return r, rdapInconclusive
 	case 404:
+		// Broken web servers answer every path with an HTML 404 page, which
+		// says nothing about the domain. Real RDAP 404 replies use JSON.
+		if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == "text/html" {
+			r.Code = "other"
+			return r, rdapInconclusive
+		}
 		r.Code = "not_found"
 		// The parent registry does not know names in separately run zones.
-		if resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
+		if authoritative || resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
 			return r, rdapAbsent
 		}
 		return r, rdapInconclusive
@@ -266,7 +306,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	if dated {
 		return r, rdapRegistered
 	}
-	hidden := withheld[tld(d)] != nil
+	hidden := withheld[policyTLD(d)] != nil
 	for _, v := range data.Redacted {
 		n := strings.ToLower(v.Name.Type + " " + v.Name.Description)
 		hidden = hidden || strings.Contains(n, "expiration date") || strings.Contains(n, "expiry date")

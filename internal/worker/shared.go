@@ -35,6 +35,34 @@ func cooldown(row db.Row) error {
 	return nil
 }
 
+// queueTargets queues the certificate checks of a domain whose registry asked us
+// to stay away. Only their own cooldown applies. Without any targets it returns
+// blocked, the registry's cooldown.
+func queueTargets(tx *sql.Tx, id int64, blocked error) error {
+	targets, e := db.Rows(tx, "SELECT id,last_checked_at,next_check_at,unixepoch() now FROM ssl_targets WHERE domain_id=?", id)
+	if e != nil {
+		return e
+	}
+	queued := false
+	for _, t := range targets {
+		if e = cooldown(t); e != nil {
+			var wait, least CooldownError
+			if errors.As(e, &wait) && errors.As(blocked, &least) && wait.RetryAfter < least.RetryAfter {
+				blocked = e
+			}
+			continue
+		}
+		if _, e = tx.Exec("UPDATE ssl_targets SET next_check_at=0 WHERE id=?", t["id"]); e != nil {
+			return e
+		}
+		queued = true
+	}
+	if queued {
+		return nil
+	}
+	return blocked
+}
+
 // Copy only public registry data. Retain the original timestamps so subsequent
 // reads or new subscribers can never extend the lifetime of a cached result.
 func (w *Worker) registration(ctx context.Context, v db.Row) (checker.Result, error) {

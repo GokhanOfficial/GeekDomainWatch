@@ -1,7 +1,8 @@
-import { screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "@/lib/auth-redirect";
+import { createQueryClient } from "@/lib/query-client";
 import { mockApi, renderApp } from "./helpers";
 
 const LOGIN = "https://auth.example.com/login?return_to=https%3A%2F%2Fwatch.example.com";
@@ -160,6 +161,94 @@ describe("dashboard", () => {
     expect(backend.domains()[0]!.ssl_targets).toEqual([]);
   });
 
+  it("opens a domain from the timeline with the mouse", async () => {
+    mockApi();
+    renderApp();
+    await userEvent.click(await screen.findByRole("button", { name: /^example\.org, Domain · 2 gün/ }));
+    await screen.findByRole("dialog", { name: "example.org" });
+  });
+
+  it("never saves an incomplete manual date as empty", async () => {
+    const { calls, backend } = mockApi();
+    const item = backend.domains()[0]!;
+    item.manual_expiry = "2032-02-29";
+    window.history.replaceState(null, "", `/domains/${item.id}`);
+    renderApp();
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    await userEvent.click(within(sheet).getByRole("tab", { name: "Kayıt" }));
+    const input = within(sheet).getByLabelText("Manuel bitiş tarihi");
+    // Browsers report a half-typed date as an empty value with badInput.
+    Object.defineProperty(input, "validity", { configurable: true, value: { badInput: true } });
+    fireEvent.change(input, { target: { value: "" } });
+    expect(within(sheet).getByRole("alert")).toHaveTextContent("Geçerli ve eksiksiz bir tarih girin");
+    expect(input).toHaveAttribute("aria-invalid", "true");
+    expect(within(sheet).getByRole("button", { name: "Kaydet" })).toBeDisabled();
+    await userEvent.click(within(sheet).getByRole("button", { name: "Geri al" }));
+    expect(within(sheet).queryByRole("alert")).not.toBeInTheDocument();
+    expect(within(sheet).getByLabelText("Manuel bitiş tarihi")).toHaveValue("2032-02-29");
+
+    // Starting from an empty field the value never changes, only blur tells.
+    await userEvent.click(within(sheet).getByRole("button", { name: "Otomatiğe dön" }));
+    const empty = within(sheet).getByLabelText("Manuel bitiş tarihi");
+    Object.defineProperty(empty, "validity", { configurable: true, value: { badInput: true } });
+    fireEvent.blur(empty);
+    expect(within(sheet).getByRole("button", { name: "Kaydet" })).toBeDisabled();
+    expect(calls.some((call) => call.method === "PATCH")).toBe(false);
+  });
+
+  it("judges the registration by its own check and keeps the note for old dates only", async () => {
+    const { backend } = mockApi();
+    const [first, second] = backend.domains();
+    Object.assign(first!, { expires_at: null, expiry_source: "", last_error: "timeout" });
+    first!.ssl_targets[0]!.last_checked_at = null;
+    Object.assign(second!, { manual_expiry: "2032-02-29", last_error: "timeout" });
+    window.history.replaceState(null, "", `/domains/${first!.id}`);
+    const view = renderApp();
+    let sheet = await screen.findByRole("dialog", { name: first!.name });
+    expect(within(sheet).queryByText("İlk kontrol sırada")).not.toBeInTheDocument();
+    view.unmount();
+    window.history.replaceState(null, "", `/domains/${second!.id}`);
+    renderApp();
+    sheet = await screen.findByRole("dialog", { name: second!.name });
+    expect(within(sheet).getByText(/Son kontrol başarısız/)).toBeInTheDocument();
+    expect(within(sheet).queryByText(/son başarılı kontrolden/)).not.toBeInTheDocument();
+  });
+
+  it("keeps an open detail fresh until the first check is done", async () => {
+    const { backend } = mockApi();
+    const item = backend.domains()[0]!;
+    Object.assign(item, { created_at: Math.floor(Date.now() / 1000), last_checked_at: null, expires_at: null, registrar: "" });
+    window.history.replaceState(null, "", `/domains/${item.id}`);
+    renderApp();
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    await within(sheet).findByText("Henüz yok");
+    // Let the first detail response arrive, so only polling can bring the change.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    Object.assign(item, { last_checked_at: 5, registrar: "Fresh Registrar" });
+    await within(sheet).findByText("Fresh Registrar", {}, { timeout: 5000 });
+  }, 10_000);
+
+  it("reloads an open detail once the list knows a newer check", async () => {
+    const { backend, calls } = mockApi();
+    const item = backend.domains()[0]!;
+    const client = createQueryClient();
+    window.history.replaceState(null, "", `/domains/${item.id}`);
+    renderApp(client);
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    const loads = () => calls.filter((call) => call.path === `/domains/${item.id}`).length;
+    await waitFor(() => expect(loads()).toBe(1));
+    // The detail is up to date, so a list refresh alone must not reload it.
+    await client.invalidateQueries({ queryKey: ["domains"] });
+    expect(loads()).toBe(1);
+    // A slow check ended after the button had stopped waiting for it.
+    const target = item.ssl_targets[0]!;
+    Object.assign(item, { registrar: "Late Registrar" });
+    target.last_checked_at = (target.last_checked_at ?? 0) + 1000;
+    await client.invalidateQueries({ queryKey: ["domains"] });
+    await within(sheet).findByText("Late Registrar");
+    expect(loads()).toBe(2);
+  });
+
   it("adds domains in bulk and shows a result per line", async () => {
     const { calls } = mockApi({ empty: true });
     renderApp();
@@ -245,6 +334,20 @@ describe("notifications", () => {
     await screen.findByText("@demo_operator", {}, { timeout: 5000 });
     await waitFor(() => expect(calls.some((call) => (call.body as { telegram_enabled?: boolean })?.telegram_enabled)).toBe(true));
   }, 10_000);
+
+  it("reloads domains and reminders after a timezone change", async () => {
+    const { calls } = mockApi();
+    renderApp();
+    const zone = await screen.findByLabelText("Saat dilimi");
+    await waitFor(() => expect(calls.some((call) => call.path.startsWith("/domains"))).toBe(true));
+    const seen = calls.length;
+    await userEvent.selectOptions(zone, "Asia/Tokyo");
+    await waitFor(() => {
+      const later = calls.slice(seen).map((call) => call.path);
+      expect(later.some((path) => path.startsWith("/domains"))).toBe(true);
+      expect(later.some((path) => path.startsWith("/notifications"))).toBe(true);
+    });
+  });
 
   it("verifies a custom address with a pasted code", async () => {
     const { backend } = mockApi();

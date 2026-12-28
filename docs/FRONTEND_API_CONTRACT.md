@@ -182,7 +182,7 @@ Request: `{"confirm":"DELETE"}`. The next `GET /me` must create a fresh, empty p
 }
 ```
 
-- `POST /domains/{id}/check` answers `429` within 60 seconds of the previous one.
+- `POST /domains/{id}/check` answers `429` within 60 seconds of the previous one. While the domain's `last_error` is `rate_limited`, only its SSL targets are queued and the domain's own timestamps stay unchanged; without SSL targets the answer is `429` until the registry may be asked again.
 - The UI does not call `/domains/{id}/logs` yet; the detail response already carries the last 20 rows.
 
 ### CheckLog

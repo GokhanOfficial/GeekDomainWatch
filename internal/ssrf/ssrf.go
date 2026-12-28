@@ -46,6 +46,22 @@ func DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	return connect(ctx, network, port, ips, (&net.Dialer{}).DialContext)
 }
 
+// Resolve returns the addresses of host, or ErrBlocked if any is not public.
+// Dial the results through DialContext to keep them pinned.
+func Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
+	ips, e := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if e != nil {
+		return nil, e
+	}
+	for i, a := range ips {
+		if !Public(a) {
+			return nil, ErrBlocked
+		}
+		ips[i] = a.Unmap()
+	}
+	return ips, nil
+}
+
 // Validate every DNS answer before dialing pinned addresses. Alternate families.
 func connect(ctx context.Context, n, p string, ips []netip.Addr, dial DialFunc) (net.Conn, error) {
 	var families [2][]netip.Addr

@@ -125,7 +125,7 @@ func TestUnpublishedExpiryNeedsConfirmedRegistration(t *testing.T) {
 	}
 	for _, tc := range []struct{ domain, body, code string }{
 		{"example.com", "Domain Name: example.com\nRegistrar: Example\n", "no_expiry"},
-		{"example.ir", "domain: example.ir\nnserver: ns1.example.com\n", "no_expiry"},
+		{"example.ir", "domain: example.ir\n", "no_expiry"},
 		{"example.de", "Domain: example.de\nStatus: invalid\n", "no_expiry"},
 		{"example.de", "Domain: example.de\n", "no_expiry"},
 		{"example.nl", "Domain name: example.nl\nStatus: in quarantine\nRegistrar:\n   Example NL\n", "no_expiry"},
@@ -278,7 +278,7 @@ func TestRDAPUnpublished(t *testing.T) {
 func TestDirectRDAPIsConclusive(t *testing.T) {
 	for status, code := range map[int]string{404: "not_found", 429: "rate_limited", 500: "other"} {
 		c, seen := stub(t, status, "", nil)
-		if r := c.Domain(context.Background(), "example.ch"); r != (Result{Source: "rdap", Code: code}) || len(*seen) != 0 {
+		if r := c.Domain(context.Background(), "example.ch"); r.Source != "rdap" || r.Code != code || (r.RetryAfter == 60) != (status == 429) || len(*seen) != 0 {
 			t.Errorf("%d: %+v %v", status, r, *seen)
 		}
 	}
@@ -299,7 +299,7 @@ func TestFallbackKeepsRDAPKnowledge(t *testing.T) {
 		{"whois contradicts", 200, noExpiry, map[string]string{iana: "whois: " + host, host: "No match"}, Result{Source: "rdap", Code: "no_expiry", Registrar: "Example Registrar"}},
 		{"whois down", 200, noExpiry, map[string]string{iana: "whois: " + host}, Result{Source: "whois", Code: "network", Registrar: "Example Registrar"}},
 		{"rdap error without whois", 500, "", map[string]string{iana: "domain: COM"}, Result{Source: "rdap", Code: "other"}},
-		{"unsupported rdap without whois", 404, "", map[string]string{iana: "domain: COM"}, Result{Source: "whois", Code: "parse"}},
+		{"unsupported rdap without whois", 404, "", map[string]string{iana: "domain: COM"}, Result{Source: "whois", Code: "no_expiry"}},
 		{"unsupported rdap with whois down", 404, "", map[string]string{iana: "whois: " + host}, Result{Source: "whois", Code: "network"}},
 		{"unsupported rdap", 404, "", map[string]string{iana: "whois: " + host, host: "Expires: 2028-09-13"}, Result{Expiry: day(2028, 9, 13), Source: "whois"}},
 	} {

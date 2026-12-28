@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,16 @@ func covers(cert *x509.Certificate, host string) bool {
 	return false
 }
 
+// inspectionSuites offers everything the library can negotiate, so that the
+// certificates of outdated servers can be read too.
+var inspectionSuites = func() []uint16 {
+	var ids []uint16
+	for _, s := range slices.Concat(tls.CipherSuites(), tls.InsecureCipherSuites()) {
+		ids = append(ids, s.ID)
+	}
+	return ids
+}()
+
 func (c *Checker) SSL(ctx context.Context, h string, port int) Result {
 	r := Result{Source: "tls", Code: "parse"}
 	if port < 1 || port > 65535 {
@@ -44,8 +55,9 @@ func (c *Checker) SSL(ctx context.Context, h string, port int) Result {
 		return r
 	}
 	defer conn.Close()
-	// Inspection must also return expired and self-signed certificates.
-	client := tls.Client(conn, &tls.Config{ServerName: h, MinVersion: tls.VersionTLS12, InsecureSkipVerify: true})
+	// Inspection must also return expired and self-signed certificates, and
+	// those of legacy servers. Nothing is sent over this connection.
+	client := tls.Client(conn, &tls.Config{ServerName: h, MinVersion: tls.VersionTLS10, CipherSuites: inspectionSuites, InsecureSkipVerify: true})
 	if e = client.HandshakeContext(sub); e != nil {
 		r.Code = classify(e, "tls")
 		return r

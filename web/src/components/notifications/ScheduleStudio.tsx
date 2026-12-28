@@ -72,6 +72,8 @@ function PreferenceFields() {
   const detected = browserTimeZone();
   const zones = useMemo(() => timeZones(me.timezone, detected), [me.timezone, detected]);
   const save = useAction((timezone: string) => api.updatePreferences({ timezone, locale }), {
+    // Manual expiry days end at midnight of the account's zone.
+    invalidate: [keys.domains, ["domain"], keys.notifications],
     onSuccess: (_, timezone) => {
       client.setQueryData<Me>(ME_KEY, (old) => old && { ...old, timezone });
       toast.ok(t.schedule.preferencesSaved);

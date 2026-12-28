@@ -37,9 +37,9 @@ export function mockApi(options: DemoOptions = {}, override?: (call: Call) => Re
   return { backend, calls };
 }
 
-export function renderApp() {
+export function renderApp(client = createQueryClient()) {
   return render(
-    <QueryClientProvider client={createQueryClient()}>
+    <QueryClientProvider client={client}>
       <I18nProvider>
         <App />
       </I18nProvider>

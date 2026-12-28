@@ -1,5 +1,5 @@
 import { LoaderCircle, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Badge, Dot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Sheet } from "@/components/ui/dialog";
@@ -8,10 +8,11 @@ import { SwitchRow } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { keys, useAction, useDomainDetail, useDomains, useNotificationSettings } from "@/hooks/use-api";
+import { hasNewerCheck } from "@/hooks/use-check";
 import { ME_KEY, useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import { ApiError, api } from "@/lib/api";
-import { isAwaitingFirstCheck, severityForDays } from "@/lib/domain-status";
+import { severityForDays } from "@/lib/domain-status";
 import type { Domain, DomainDetail } from "@/types/api";
 import { AlertsTab } from "./AlertsTab";
 import { CheckButton } from "./CheckButton";
@@ -91,7 +92,7 @@ function SheetBody({
           title={t.detail.lastError(t.checkErrors[domain.last_error] ?? domain.last_error)}
           className="mx-4 mb-4 sm:mx-5"
         >
-          {domain.expires_at !== null && t.detail.keepsOld}
+          {domain.expires_at !== null && domain.expiry_source !== "manual" && t.detail.keepsOld}
         </Notice>
       )}
       <div className="flex flex-wrap items-center gap-x-5 gap-y-3 border-y bg-card-muted px-4 py-3 sm:px-5">
@@ -162,7 +163,7 @@ function ExpiryBadge({ domain }: { domain: Domain }) {
   if (domain.expiry_source === "unpublished") return <Badge>{t.table.withheld}</Badge>;
   if (domain.expiry_source === "psl") return <Badge>{t.table.privateSuffix}</Badge>;
   if (domain.remaining_days === null) {
-    return <Badge>{isAwaitingFirstCheck(domain) ? t.table.pending : t.common.unknown}</Badge>;
+    return <Badge>{domain.last_checked_at === null ? t.table.pending : t.common.unknown}</Badge>;
   }
   const tone = domain.notify_paused ? "idle" : severityForDays(domain.remaining_days);
   return (
@@ -175,11 +176,18 @@ function ExpiryBadge({ domain }: { domain: Domain }) {
 
 function SheetForDomain({ id, open, onClose }: { id: number; open: boolean; onClose: () => void }) {
   const { t } = useI18n();
-  const { data: list } = useDomains();
+  const { data: list, dataUpdatedAt: listUpdatedAt } = useDomains();
   const { data: detail, error, isPlaceholderData, refetch } = useDomainDetail(id, open);
   const missing = error instanceof ApiError && error.status === 404;
   // The list already knows the domain fields, so the sheet opens instantaneously.
-  const known = detail ?? list?.find((domain) => domain.id === id);
+  const listed = list?.find((domain) => domain.id === id);
+  const known = detail ?? listed;
+  // A check may end after its button stopped polling. Only the list refreshes
+  // by itself, so let it bring the open detail along.
+  const outdated = open && !isPlaceholderData && !!listed && !!detail && hasNewerCheck(listed, detail);
+  useEffect(() => {
+    if (outdated) void refetch();
+  }, [outdated, listUpdatedAt, refetch]);
   return (
     <Sheet
       open={open}

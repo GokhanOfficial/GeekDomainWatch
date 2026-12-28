@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -12,16 +15,100 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
+// maxWHOISAddresses bounds how many addresses of one server a query may reach.
+const maxWHOISAddresses = 3
+
+const (
+	ianaWHOIS = "whois.iana.org"
+
+	registryTTL   = 24 * time.Hour
+	registryRetry = 5 * time.Minute
+	// Includes the queue: after a start many TLDs ask the one IANA server, and
+	// lookup spaces them out. Each exchange has its own, shorter deadlines.
+	registryTimeout = time.Minute
+)
+
+// exchangeHost queries a server and, if it hangs up without a single byte,
+// its other addresses. HKIRC publishes one that resets every connection. A
+// reply that stays empty is a broken service, not a record without a date.
 func (c *Checker) exchangeHost(ctx context.Context, host, q string) (string, error) {
+	s, e := c.exchangeFailover(ctx, host, q)
+	if e == nil && strings.TrimSpace(s) == "" {
+		return "", io.ErrUnexpectedEOF
+	}
+	return s, e
+}
+
+func (c *Checker) exchangeFailover(ctx context.Context, host, q string) (string, error) {
+	s, peer, e := c.exchangeAddr(ctx, host, q)
+	if !peer.connected || !hungUp(s, e) || ctx.Err() != nil {
+		return s, e
+	}
+	// Dialing the validated addresses instead of the name keeps a changed DNS
+	// answer from redirecting the query; the dialer checks them once more.
+	addrs, resolveErr := c.resolve(ctx, host)
+	if resolveErr != nil {
+		return s, e
+	}
+	for _, a := range alternatives(addrs, peer.addr) {
+		if other, _, otherErr := c.exchangeAddr(ctx, a.String(), q); otherErr == nil && other != "" {
+			return other, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+	return s, e
+}
+
+// hungUp reports a connection closed or reset before any data arrived.
+func hungUp(s string, e error) bool {
+	var n net.Error
+	return s == "" && !errors.Is(e, errLimit) && !(errors.As(e, &n) && n.Timeout())
+}
+
+// alternatives puts the family that just connected first: the other one may
+// not be routed at all.
+func alternatives(addrs []netip.Addr, used netip.Addr) []netip.Addr {
+	var same, other []netip.Addr
+	for _, a := range addrs {
+		a = a.Unmap()
+		if a == used || slices.Contains(same, a) || slices.Contains(other, a) {
+			continue
+		}
+		if a.Is4() == used.Is4() {
+			same = append(same, a)
+		} else {
+			other = append(other, a)
+		}
+	}
+	same = append(same, other...)
+	return same[:min(len(same), maxWHOISAddresses-1)]
+}
+
+type whoisPeer struct {
+	connected bool
+	addr      netip.Addr
+}
+
+func (c *Checker) exchangeAddr(ctx context.Context, host, q string) (string, whoisPeer, error) {
 	connect, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	conn, e := c.dial(connect, "tcp", net.JoinHostPort(host, "43"))
 	if e != nil {
-		return "", e
+		return "", whoisPeer{}, e
+	}
+	peer := whoisPeer{connected: true}
+	if a, e := netip.ParseAddrPort(conn.RemoteAddr().String()); e == nil {
+		peer.addr = a.Addr().Unmap()
 	}
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
-	return exchange(conn, q, 8*time.Second)
+	s, e := exchange(conn, q, 8*time.Second)
+	if e != nil && ctx.Err() != nil {
+		e = ctx.Err() // instead of the closed connection it caused
+	}
+	return s, peer, e
 }
 
 func exchange(conn net.Conn, q string, timeout time.Duration) (string, error) {
@@ -75,31 +162,44 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 	c.mu.Lock()
 	v := c.servers[tld]
 	c.mu.Unlock()
-	if time.Now().Before(v.until) {
-		return v.host, nil
+	if !time.Now().Before(v.until) {
+		s, e := c.query(ctx, ianaWHOIS, tld)
+		h := referral(s, "whois", "refer")
+		if f := fields(s); e == nil && h == "" && !strings.EqualFold(f["domain"], tld) && !strings.EqualFold(f["domain-ace"], tld) {
+			// Only a record of the TLD proves that it has no WHOIS service. For
+			// IDN TLDs "domain" holds the Unicode form.
+			e = io.ErrUnexpectedEOF
+		}
+		switch {
+		case e == nil:
+			v = record{host: h, missing: h == "", until: time.Now().Add(registryTTL)}
+		case v.host != "" || v.missing:
+			// Servers rarely move, so the old answer beats none.
+			v.until = time.Now().Add(registryRetry)
+		default:
+			return "", e
+		}
+		c.mu.Lock()
+		c.servers[tld] = v
+		c.mu.Unlock()
 	}
-	s, e := c.query(ctx, "whois.iana.org", tld)
-	if e != nil {
-		return "", e
-	}
-	h := referral(s, "whois", "refer")
-	if h == "" {
+	if v.missing {
 		return "", errNoWHOIS
 	}
-	c.mu.Lock()
-	c.servers[tld] = record{h, time.Now().Add(24 * time.Hour)}
-	c.mu.Unlock()
-	return h, nil
+	return v.host, nil
 }
 
 // specialWHOIS maps second-level registries whose parent TLD WHOIS does not
-// serve them: CentralNic zones with real expiry dates and .za, for which IANA
-// lists no WHOIS server at all.
+// serve them: privately run zones with real expiry dates, .ac.uk and .za, for
+// which IANA lists no WHOIS server at all.
 var specialWHOIS = map[string]string{
 	"co.za":   "coza-whois.registry.net.za",
 	"net.za":  "net-whois.registry.net.za",
 	"org.za":  "org-whois.registry.net.za",
 	"web.za":  "web-whois.registry.net.za",
+	"ac.uk":   "whois.ja.net",
+	"it.com":  "whois.it.com",
+	"pp.ua":   "whois.pp.ua",
 	"ae.org":  "whois.centralnic.com",
 	"com.de":  "whois.centralnic.com",
 	"com.se":  "whois.centralnic.com",
@@ -157,18 +257,22 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 		}
 		host, e = c.registry(ctx, tld(d))
 		if e != nil {
-			return Result{Code: classify(e, "network")}, !errors.Is(e, errNoWHOIS)
+			return failed(e), !errors.Is(e, errNoWHOIS)
 		}
 	}
 	q := d
-	if host == "whois.jprs.jp" {
+	switch host {
+	case "whois.jprs.jp":
 		q = d + "/e"
+	case "whois.denic.de":
+		q = "-T dn,ace " + d // IDNs are only found in ACE form with this flag
 	}
 	s, e := c.query(ctx, host, q)
 	if e != nil {
-		return Result{Code: classify(e, "network")}, true
+		return failed(e), true
 	}
 	r := parseRecord(s, d)
+	r.Registrar = c.registrarOrg(ctx, host, r.Registrar)
 	if r.Code != "no_expiry" {
 		return r, true
 	}
@@ -178,7 +282,9 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 	}
 	s, e = c.query(ctx, next, d)
 	if e != nil {
-		return Result{Code: classify(e, "network"), Registrar: r.Registrar}, true
+		final := failed(e)
+		final.Registrar = r.Registrar
+		return final, true
 	}
 	final := parseRecord(s, d)
 	if final.Registrar == "" {
