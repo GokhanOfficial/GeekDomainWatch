@@ -36,7 +36,7 @@ func TestRDAPBaseOrder(t *testing.T) {
 		{"example.com", listed, true},
 		{"example.example", listed, true}, // IANA wins over the built-in list
 		{"example.io", "https://extra.example/domain", true},
-		{"example.gb.net", "", false}, // the .net registry does not run the zone
+		{"example.gb.net", "", false}, // separately run zone without RDAP skips parent TLD RDAP
 		{"example.org", "", true},
 	} {
 		if base, authoritative := c.rdapBase(context.Background(), tc.domain); base != tc.base || authoritative != tc.authoritative {
@@ -78,8 +78,11 @@ func TestBuiltInRDAPServers(t *testing.T) {
 			t.Errorf("%s: %q", tld, c.extra[tld])
 		}
 	}
-	if c.zones["co.com"] != "https://rdap.centralnic.com/co.com/domain" {
-		t.Error(c.zones["co.com"])
+	if c.zones["co.com"] != "https://rdap.centralnic.com/co.com/domain" || c.zones["it.com"] != "https://rdap.it.com/domain" {
+		t.Error(c.zones["co.com"], c.zones["it.com"])
+	}
+	if c.extra["ws"] != "" {
+		t.Error("ws RDAP omits registrar name; WHOIS should be used")
 	}
 }
 
@@ -214,11 +217,42 @@ func TestIDNSiblingsShareLocalRules(t *testing.T) {
 }
 
 func TestMoreWithheldRegistries(t *testing.T) {
-	for _, tld := range []string{"om", "tn", "aw", "qa"} {
+	for _, tld := range []string{"om", "tn", "aw"} {
 		d := "example." + tld
 		if r := parseRecord("Domain Name: "+d+"\nRegistrar Name: Example\n", d); r != (Result{Source: SourceUnpublished, Registrar: "Example"}) {
 			t.Errorf("%s: %+v", tld, r)
 		}
+	}
+	// .qa publishes expiry in RDAP; a dateless WHOIS fallback during an RDAP
+	// outage must return an error so the worker preserves the known date.
+	n, c, _ := newRDAPNet(t)
+	c.extra = map[string]string{"qa": n.URL + "/registry/domain"}
+	n.registry.Store(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
+	c.query = func(_ context.Context, h, _ string) (string, error) {
+		if h == ianaWHOIS {
+			return "whois: whois.registry.qa", nil
+		}
+		return "Domain Name: example.qa\nRegistrar Name: Example QA\n", nil
+	}
+	if r := c.Domain(context.Background(), "example.qa"); r.Source == SourceUnpublished || r.Code != "no_expiry" {
+		t.Errorf("qa RDAP outage: %+v", r)
+	}
+	// HTML 404 pages from broken RDAP servers must not mark domains absent.
+	n2, c2, _ := newRDAPNet(t)
+	c2.extra = map[string]string{"ng": n2.URL + "/registry/domain"}
+	n2.registry.Store(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(404)
+		w.Write([]byte("<h1>404 Not Found</h1>"))
+	}))
+	c2.query = func(_ context.Context, h, _ string) (string, error) {
+		if h == ianaWHOIS {
+			return "whois: whois.nic.net.ng", nil
+		}
+		return "", context.DeadlineExceeded
+	}
+	if r := c2.Domain(context.Background(), "example.com.ng"); r.Code != "timeout" {
+		t.Errorf("html 404 fallback: %+v", r)
 	}
 	for value, source := range map[string]string{"N/A": SourceUnpublished, "soon": ""} {
 		if r := parseRecord("Domain Name: example.dz\nRegistrar: Example\nExpiry Date: "+value+"\n", "example.dz"); r.Source != source {

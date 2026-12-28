@@ -233,7 +233,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
   - `remaining_days = ceil((expires_at - now) / 86400)` clamped to `>= 0`.
   - Candidate list = active thresholds (`1..=365`, plus `0` if `remaining_days == 0`).
   - For each enabled channel (`telegram` if `telegram_enabled && telegram_chat_id != NULL && !telegram_blocked`, `email` if `email_enabled && verifiedEmail != ""`):
-    - Find already recorded thresholds for `(subject_key, channel)` within `abs(expires_at - expiry) < 2*86400` (prevents duplicate alerts from timezone changes or RDAP↔WHOIS 1-day drift while keeping renewals distinct).
+    - Find already recorded thresholds for `(subject_key, channel)` within `abs(expires_at - expiry) < 2*86400` for domains (prevents duplicate alerts from timezone changes or RDAP↔WHOIS 1-day drift while keeping renewals distinct) and by exact `expiry_day` for SSL targets.
     - Among candidate thresholds with `remaining_days <= t` that are strictly smaller than the minimum already-recorded threshold (if any):
       - Insert the **smallest** such candidate as `pending`.
       - Insert any larger skipped candidates as `skipped` (catch-up without spam).

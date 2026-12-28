@@ -86,7 +86,12 @@ func Plan(s *db.Store, now int64) error {
 					continue
 				}
 				var previous int
-				if e = tx.QueryRow("SELECT coalesce(min(threshold_days),366) FROM notifications WHERE subject_key=? AND abs(expires_at-?)<? AND channel=?", key, expiry, sameExpiry, ch).Scan(&previous); e != nil {
+				if v.String("kind") == "domain" {
+					e = tx.QueryRow("SELECT coalesce(min(threshold_days),366) FROM notifications WHERE subject_key=? AND abs(expires_at-?)<? AND channel=?", key, expiry, sameExpiry, ch).Scan(&previous)
+				} else {
+					e = tx.QueryRow("SELECT coalesce(min(threshold_days),366) FROM notifications WHERE subject_key=? AND expiry_day=? AND channel=?", key, date, ch).Scan(&previous)
+				}
+				if e != nil {
 					return e
 				}
 				status := "pending"

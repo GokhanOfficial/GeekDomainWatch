@@ -197,6 +197,26 @@ func TestShiftedDayDoesNotRepeatReminders(t *testing.T) {
 	plan(now+4*86400, expiry-3600, 1)
 	s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
 	plan(now+365*86400, expiry+365*86400, 1)
+
+	// SSL certificates use immutable UTC NotAfter, so short-lived (<48h)
+	// renewals still get their own reminders on a new UTC expiry_day.
+	if _, err := s.Exec("INSERT INTO ssl_targets(domain_id,host,port,expires_at,created_at,next_check_at) VALUES(1,'example.com',443,?,1,1)", now+86400); err != nil {
+		t.Fatal(err)
+	}
+	if err := Plan(s, now); err != nil {
+		t.Fatal(err)
+	}
+	s.Exec("UPDATE notifications SET status='sent' WHERE kind='ssl' AND status='pending'")
+	if _, err := s.Exec("UPDATE ssl_targets SET expires_at=?", now+2*86400); err != nil {
+		t.Fatal(err)
+	}
+	if err := Plan(s, now+86400); err != nil {
+		t.Fatal(err)
+	}
+	var sslPending int
+	if err := s.QueryRow("SELECT count(*) FROM notifications WHERE kind='ssl' AND status='pending'").Scan(&sslPending); err != nil || sslPending != 1 {
+		t.Fatal(sslPending, err)
+	}
 }
 
 func TestPrunedRemindersAreNotRepeated(t *testing.T) {

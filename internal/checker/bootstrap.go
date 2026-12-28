@@ -60,6 +60,10 @@ func (c *Checker) rdapBase(ctx context.Context, d string) (string, bool) {
 	if base := c.zones[zone]; base != "" && !custom {
 		return base, true
 	}
+	// Separately run zones without their own RDAP must not hit the parent TLD's RDAP.
+	if zoneWHOIS(d) != "" && !custom {
+		return "", false
+	}
 	name := tld(d)
 	if base := c.direct[name]; base != "" {
 		return base, true

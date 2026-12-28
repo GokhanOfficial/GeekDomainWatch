@@ -35,7 +35,6 @@ func extraRDAP() map[string]string {
 		"rs":         "https://rdap.rnids.rs/domain",
 		"sk":         "https://rdap.sk-nic.sk/sk/domain",
 		"vu":         "https://rdap.dnrs.vu/domain",
-		"ws":         "https://rdap.website.ws/domain",
 		"xn--90a3ac": "https://rdap.rnids.rs/domain",
 	}
 	for _, tld := range strings.Fields("ac ag bz gi io lc me mn sh vc") {
@@ -50,8 +49,10 @@ func extraRDAP() map[string]string {
 // zoneRDAP lists the services of second-level zones that are run apart from
 // their TLD, whose own registry answers 404 for every name in them.
 func zoneRDAP() map[string]string {
-	servers := map[string]string{}
-	for _, zone := range strings.Fields("ae.org co.com com.de com.se de.com eu.com gb.net uk.com us.com za.com") {
+	servers := map[string]string{
+		"it.com": "https://rdap.it.com/domain",
+	}
+	for _, zone := range strings.Fields("ae.org br.com cn.com co.com com.de com.se de.com eu.com gb.net gr.com hu.net jp.net jpn.com mex.com ru.com sa.com se.net uk.com uk.net us.com us.org za.com") {
 		servers[zone] = "https://rdap.centralnic.com/" + zone + "/domain"
 	}
 	return servers
@@ -110,7 +111,6 @@ var withheld = map[string]func(record43) bool{
 	"nz": sponsored,                    // shows only creation and update dates
 	"om": sponsored,                    // record without an expiry date
 	"pe": sponsored,                    // record without any dates
-	"qa": sponsored,                    // date only in RDAP, not on port 43
 	"ro": sponsored,                    // shows only the registration date
 	"tn": sponsored,                    // shows only the registration date
 	// Record without an expiry date or registrar.

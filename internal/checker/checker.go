@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"mime"
 	"net"
 	"net/http"
 	"net/netip"
@@ -231,6 +232,12 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 		r.RetryAfter = ceilSeconds(retryAfter(resp.Header.Get("Retry-After"), time.Now()))
 		return r, rdapInconclusive
 	case 404:
+		// Broken web servers answer every path with an HTML 404 page, which
+		// says nothing about the domain. Real RDAP 404 replies use JSON.
+		if mt, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type")); mt == "text/html" {
+			r.Code = "other"
+			return r, rdapInconclusive
+		}
 		r.Code = "not_found"
 		// The parent registry does not know names in separately run zones.
 		if authoritative || resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
