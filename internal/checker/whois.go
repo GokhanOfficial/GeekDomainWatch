@@ -29,8 +29,17 @@ const (
 )
 
 // exchangeHost queries a server and, if it hangs up without a single byte,
-// its other addresses. HKIRC publishes one that resets every connection.
+// its other addresses. HKIRC publishes one that resets every connection. A
+// reply that stays empty is a broken service, not a record without a date.
 func (c *Checker) exchangeHost(ctx context.Context, host, q string) (string, error) {
+	s, e := c.exchangeFailover(ctx, host, q)
+	if e == nil && strings.TrimSpace(s) == "" {
+		return "", io.ErrUnexpectedEOF
+	}
+	return s, e
+}
+
+func (c *Checker) exchangeFailover(ctx context.Context, host, q string) (string, error) {
 	s, peer, e := c.exchangeAddr(ctx, host, q)
 	if !peer.connected || !hungUp(s, e) || ctx.Err() != nil {
 		return s, e
@@ -155,12 +164,14 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 	c.mu.Unlock()
 	if !time.Now().Before(v.until) {
 		s, e := c.query(ctx, ianaWHOIS, tld)
-		if e == nil && strings.TrimSpace(s) == "" {
+		h := referral(s, "whois", "refer")
+		if f := fields(s); e == nil && h == "" && !strings.EqualFold(f["domain"], tld) && !strings.EqualFold(f["domain-ace"], tld) {
+			// Only a record of the TLD proves that it has no WHOIS service. For
+			// IDN TLDs "domain" holds the Unicode form.
 			e = io.ErrUnexpectedEOF
 		}
 		switch {
 		case e == nil:
-			h := referral(s, "whois", "refer")
 			v = record{host: h, missing: h == "", until: time.Now().Add(registryTTL)}
 		case v.host != "" || v.missing:
 			// Servers rarely move, so the old answer beats none.
@@ -179,13 +190,16 @@ func (c *Checker) resolveRegistry(ctx context.Context, tld string) (string, erro
 }
 
 // specialWHOIS maps second-level registries whose parent TLD WHOIS does not
-// serve them: CentralNic zones with real expiry dates and .za, for which IANA
-// lists no WHOIS server at all.
+// serve them: privately run zones with real expiry dates, .ac.uk and .za, for
+// which IANA lists no WHOIS server at all.
 var specialWHOIS = map[string]string{
 	"co.za":   "coza-whois.registry.net.za",
 	"net.za":  "net-whois.registry.net.za",
 	"org.za":  "org-whois.registry.net.za",
 	"web.za":  "web-whois.registry.net.za",
+	"ac.uk":   "whois.ja.net",
+	"it.com":  "whois.it.com",
+	"pp.ua":   "whois.pp.ua",
 	"ae.org":  "whois.centralnic.com",
 	"com.de":  "whois.centralnic.com",
 	"com.se":  "whois.centralnic.com",
@@ -247,8 +261,11 @@ func (c *Checker) registryWHOIS(ctx context.Context, d string) (Result, bool) {
 		}
 	}
 	q := d
-	if host == "whois.jprs.jp" {
+	switch host {
+	case "whois.jprs.jp":
 		q = d + "/e"
+	case "whois.denic.de":
+		q = "-T dn,ace " + d // IDNs are only found in ACE form with this flag
 	}
 	s, e := c.query(ctx, host, q)
 	if e != nil {

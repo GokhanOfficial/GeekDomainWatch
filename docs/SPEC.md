@@ -205,7 +205,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
 
 ### Domain Lookup Flow
 1. Normalize input (`domain.ParseInput`): strip scheme/userinfo/path/query/fragment/port/trailing dot, lowercase, IDN punycode (`idna.Lookup.ToASCII`), validate labels (`<=63`, total `<=253`, no leading/trailing `-`, reject IPv4/IPv6), resolve the registrable domain with the Public Suffix List (PSL) and require a recognized top-level domain. For private suffixes without a supported registry endpoint, skip RDAP and WHOIS, report source `psl` with null expiry and no error, and continue SSL monitoring.
-2. **RDAP (Direct IANA Bootstrap `https://data.iana.org/rdap/dns.json`):** Fetch and cache the RFC 9224 bootstrap list for 24h (5m retry on failure, preserving the last valid copy; falling back to `https://rdap.org/domain/{domain}` only if bootstrap never loaded; plus direct RDAP endpoints for `.ch`/`.li`). 10s timeout, 1 MB response cap, SSRF-guarded HTTP transport (max 5 redirects, each hop SSRF-guarded), and per-host `Retry-After` cooldowns. Parse `events` (`expiration`/`expiry`, with `registrar expiration`/`soft expiration` fallback), `entities` (jCard and JSContact), and `redacted` / policy-withheld registries (`unpublished`).
+2. **RDAP (Direct IANA Bootstrap `https://data.iana.org/rdap/dns.json` + Registry Overrides):** Resolve endpoints in order: zone-specific 2LD RDAP (CentralNic zones), RDAP-only registries (`.ch`/`.li`), IANA RFC 9224 bootstrap (cached 24h, 5m retry on failure, preserving last valid copy), and known unlisted official ccTLD RDAP endpoints (with WHOIS fallback on error; falling back to `https://rdap.org/domain/{domain}` only if bootstrap never loaded). 10s timeout, 1 MB response cap, SSRF-guarded HTTP transport (max 5 redirects, each hop SSRF-guarded), and per-host `Retry-After` cooldowns. Parse `events` (`expiration`/`expiry`, with `registrar expiration`/`soft expiration` fallback), `entities` (jCard and JSContact), and `redacted` / policy-withheld registries (`unpublished`).
 3. **WHOIS Fallback:** Triggered whenever RDAP returns `NoExpiry`, `RateLimited` (429), `NotFound`, `Timeout`, `Network`, `Parse`, or `Other`.
    - Resolve TLD WHOIS host via `whois.iana.org:43` (cached in memory with 24h TTL, validated hostname).
    - Query port 43 over SSRF-guarded TCP (`connect=5s`, `rw=8s`, max 256 KB). If read times out before EOF, treat as `timeout` (never treat truncated partial read as `no_expiry`).
@@ -217,7 +217,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
 ### SSL Lookup Flow
 1. Resolve host IPs via SSRF guard (reject all private/reserved IPv4 & IPv6 CIDRs).
 2. Dial `host:port` using a dual-stack strategy that gives IPv4 a fair budget even if IPv6 is unreachable (e.g., interleave IPv4/IPv6 or split per-attempt connect timeout 4s with total 12s, preferring IPv4 fallback if first IPv6 fails).
-3. Perform TLS handshake with `ServerName: host`, `InsecureSkipVerify: true`, `MinVersion: tls.VersionTLS12` (fallback to inspectable TLS if needed) so expired/self-signed certs still yield `not_after`, `issuer`, and `cert_covers_host` (SAN `DNSNames` with single-level wildcard `*.example.com` or Subject CN fallback if SAN is empty).
+3. Perform TLS handshake with `ServerName: host`, `InsecureSkipVerify: true`, `MinVersion: tls.VersionTLS10` and full inspectable cipher suites (inspection only, no sensitive payload) so expired, self-signed, or legacy-TLS certs still yield `not_after`, `issuer`, and `cert_covers_host` (SAN `DNSNames` with single-level wildcard `*.example.com` or Subject CN fallback if SAN is empty).
 4. Separately verify trust chain (`leaf.Verify` with received intermediates against system roots) → `chain_trusted` (`true`/`false`).
 
 ### Worker Scheduling & Notification Planning
@@ -233,7 +233,7 @@ PRAGMAs on open: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `b
   - `remaining_days = ceil((expires_at - now) / 86400)` clamped to `>= 0`.
   - Candidate list = active thresholds (`1..=365`, plus `0` if `remaining_days == 0`).
   - For each enabled channel (`telegram` if `telegram_enabled && telegram_chat_id != NULL && !telegram_blocked`, `email` if `email_enabled && verifiedEmail != ""`):
-    - Find already recorded thresholds for `(subject_key, expiry_day, channel)`.
+    - Find already recorded thresholds for `(subject_key, channel)` within `abs(expires_at - expiry) < 2*86400` (prevents duplicate alerts from timezone changes or RDAP↔WHOIS 1-day drift while keeping renewals distinct).
     - Among candidate thresholds with `remaining_days <= t` that are strictly smaller than the minimum already-recorded threshold (if any):
       - Insert the **smallest** such candidate as `pending`.
       - Insert any larger skipped candidates as `skipped` (catch-up without spam).

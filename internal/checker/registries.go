@@ -23,6 +23,40 @@ func directRDAP() map[string]string {
 	}
 }
 
+// extraRDAP lists official services that are missing from the IANA bootstrap
+// file. Unlike those in directRDAP, they are backed by WHOIS on failure.
+func extraRDAP() map[string]string {
+	servers := map[string]string{
+		"co":         "https://rdap.registry.co/co/domain",
+		"de":         "https://rdap.denic.de/domain",
+		"dm":         "https://rdap.dmdomains.dm/rdap/domain",
+		"my":         "https://rdap.mynic.my/rdap/domain",
+		"qa":         "https://rdap.registry.qa/domain",
+		"rs":         "https://rdap.rnids.rs/domain",
+		"sk":         "https://rdap.sk-nic.sk/sk/domain",
+		"vu":         "https://rdap.dnrs.vu/domain",
+		"ws":         "https://rdap.website.ws/domain",
+		"xn--90a3ac": "https://rdap.rnids.rs/domain",
+	}
+	for _, tld := range strings.Fields("ac ag bz gi io lc me mn sh vc") {
+		servers[tld] = "https://rdap.identitydigital.services/rdap/domain"
+	}
+	for _, tld := range strings.Fields("af ci ga ki kn kz sb so td us") {
+		servers[tld] = "https://rdap.nic." + tld + "/domain"
+	}
+	return servers
+}
+
+// zoneRDAP lists the services of second-level zones that are run apart from
+// their TLD, whose own registry answers 404 for every name in them.
+func zoneRDAP() map[string]string {
+	servers := map[string]string{}
+	for _, zone := range strings.Fields("ae.org co.com com.de com.se de.com eu.com gb.net uk.com us.com za.com") {
+		servers[zone] = "https://rdap.centralnic.com/" + zone + "/domain"
+	}
+	return servers
+}
+
 type record43 struct {
 	body      string
 	fields    map[string]string
@@ -54,26 +88,31 @@ var withheld = map[string]func(record43) bool{
 	"ae": sponsored, // record without any dates
 	"at": sponsored, // shows only the registration and change dates
 	"au": sponsored, // policy: only the last modification is public, also in RDAP
+	"aw": sponsored, // record without an expiry date
 	"be": sponsored, // shows only the registration date
 	// Only the registration status is public.
 	"bg": func(r record43) bool {
 		return strings.HasPrefix(strings.ToLower(r.fields["registration status"]), "busy")
 	},
-	"ch": sponsored,                   // RDAP only, without an expiry event
-	"de": equals("status", "connect"), // DENIC shows nothing but the status
-	"eu": sponsored,                   // EURid shows no dates on port 43
-	"gg": untilCancelled,              // no term: annual fee until cancelled
-	"hu": dated,                       // expiry is published on the registry website only, not on port 43
-	"ir": undatedIR,                   // date shown for some names only; holders can hide it
-	"je": untilCancelled,              // run together with .gg
-	"li": sponsored,                   // run together with .ch
-	"lu": sponsored,                   // record without an expiry date
-	"lv": equals("status", "active"),  // shows only the status and last update
-	"nl": sponsored,                   // SIDN shows only creation and update dates
-	"no": sponsored,                   // Norid shows only creation and update dates
-	"nz": sponsored,                   // shows only creation and update dates
-	"pe": sponsored,                   // record without any dates
-	"ro": sponsored,                   // shows only the registration date
+	"ch": sponsored,                    // RDAP only, without an expiry event
+	"de": equals("status", "connect"),  // DENIC shows nothing but the status
+	"dz": equals("expiry date", "n/a"), // date shown for some names only
+	"eu": sponsored,                    // EURid shows no dates on port 43
+	"gg": untilCancelled,               // no term: annual fee until cancelled
+	"hu": dated,                        // expiry is published on the registry website only, not on port 43
+	"ir": undatedIR,                    // date shown for some names only; holders can hide it
+	"je": untilCancelled,               // run together with .gg
+	"li": sponsored,                    // run together with .ch
+	"lu": sponsored,                    // record without an expiry date
+	"lv": equals("status", "active"),   // shows only the status and last update
+	"nl": sponsored,                    // SIDN shows only creation and update dates
+	"no": sponsored,                    // Norid shows only creation and update dates
+	"nz": sponsored,                    // shows only creation and update dates
+	"om": sponsored,                    // record without an expiry date
+	"pe": sponsored,                    // record without any dates
+	"qa": sponsored,                    // date only in RDAP, not on port 43
+	"ro": sponsored,                    // shows only the registration date
+	"tn": sponsored,                    // shows only the registration date
 	// Record without an expiry date or registrar.
 	"sa": func(r record43) bool { return r.fields["registrant name"] != "" && r.fields["name server"] != "" },
 }
@@ -101,6 +140,30 @@ func untilCancelled(r record43) bool {
 
 func tld(d string) string { return d[strings.LastIndexByte(d, '.')+1:] }
 
+// idnSibling names the TLD whose registry also runs an IDN TLD under the same
+// policy and with the same WHOIS format.
+var idnSibling = map[string]string{
+	"xn--4dbrk0ce":      "il",
+	"xn--90a3ac":        "rs",
+	"xn--90ae":          "bg",
+	"xn--e1a4c":         "eu",
+	"xn--j6w193g":       "hk",
+	"xn--mgba3a4f16a":   "ir",
+	"xn--mgbaam7a8h":    "ae",
+	"xn--mgberp4a5d4ar": "sa",
+	"xn--qxa6a":         "eu",
+}
+
+// policyTLD returns the TLD whose local parsing rules apply to d. Servers are
+// always looked up by tld instead.
+func policyTLD(d string) string {
+	name := tld(d)
+	if sibling := idnSibling[name]; sibling != "" {
+		return sibling
+	}
+	return name
+}
+
 func sameName(raw, d string) bool {
 	h, e := domain.Host(raw)
 	return e == nil && h == d
@@ -110,7 +173,7 @@ func sameName(raw, d string) bool {
 // it as available, reserved or on its way out.
 func (r record43) describes(d string) bool {
 	named := false
-	for _, k := range []string{"domain", "domain name", "domainname"} {
+	for _, k := range []string{"domain", "domain name", "domainname", "domain-ace"} {
 		for _, v := range strings.Fields(r.fields[k]) {
 			named = named || sameName(v, d)
 		}
@@ -191,7 +254,7 @@ var registrarSuffix = regexp.MustCompile(`(?i)\s*(\(\s*https?://[^)]*\)|\[Tag = 
 
 func registrarName(s, d string, f map[string]string) string {
 	name := ""
-	if key, ok := registrarKey[tld(d)]; ok {
+	if key, ok := registrarKey[policyTLD(d)]; ok {
 		name = section(s, "registrar", key)
 	}
 	for _, k := range []string{"registrar", "registrar name", "sponsoring registrar", "registrar-name", "current registrar", "registration service provider", "authorized agency"} {
@@ -206,8 +269,10 @@ func registrarName(s, d string, f map[string]string) string {
 }
 
 var (
-	jprsState = regexp.MustCompile(`^(?:Connected|Registered) \((\d{4}/\d{2}/\d{2})\)$`)
-	twExpiry  = regexp.MustCompile(`(?mi)^\s*Record expires on (\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?)\s*(\(UTC\+8\))?`)
+	// Month names are cut to three letters, both forms occur.
+	ordinalDate = regexp.MustCompile(`^(?:[A-Za-z]+,?\s+)?(\d{1,2})(?:st|nd|rd|th)?\s+([A-Za-z]{3})[a-z]*\s+(\d{4})$`)
+	jprsState   = regexp.MustCompile(`^(?:Connected|Registered) \((\d{4}/\d{2}/\d{2})\)$`)
+	twExpiry    = regexp.MustCompile(`(?mi)^\s*Record expires on (\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2}:\d{2})?)\s*(\(UTC\+8\))?`)
 )
 
 // registryDate covers dates that are only unambiguous for a known registry.
@@ -216,7 +281,7 @@ func registryDate(s, d string, f map[string]string) (time.Time, bool) {
 		dt, e := time.Parse(layout, strings.TrimSpace(v))
 		return dt, e == nil
 	}
-	switch tld(d) {
+	switch policyTLD(d) {
 	case "jp":
 		// Organizational names carry their expiry in the state.
 		if m := jprsState.FindStringSubmatch(f["state"]); m != nil {
@@ -228,6 +293,15 @@ func registryDate(s, d string, f map[string]string) (time.Time, bool) {
 		return parse("02-01-2006", f["validity"])
 	case "pt":
 		return parse("02/01/2006 15:04:05", f["expiration date"])
+	case "im":
+		return parse("02/01/2006 15:04:05", f["expiry date"])
+	case "bd":
+		return parse("02/01/2006", f["expiry date"])
+	case "uk":
+		// JANET (.ac.uk): "Wednesday 26th Jul 2028" below the header.
+		if m := ordinalDate.FindStringSubmatch(section(s, "renewal date", "")); m != nil {
+			return parse("2 Jan 2006", m[1]+" "+m[2]+" "+m[3])
+		}
 	case "cl":
 		v := f["expiration date"]
 		for zone, offset := range map[string]string{" CLST": " -0300", " CLT": " -0400"} {
@@ -249,7 +323,7 @@ func registryDate(s, d string, f map[string]string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-var expiryKeys = []string{"registry expiry date", "registrar registration expiration date", "expiration date", "expiry date", "expires on", "paid-till", "expires", "expiration time", "expire date", "expire-date", "domain expiration date", "expiry", "expiration", "valid until", "renewal date", "free-date", "expire", "exp date"}
+var expiryKeys = []string{"registry expiry date", "registrar registration expiration date", "expiration date", "expiry date", "expires on", "paid-till", "expires", "expiration time", "expire date", "expire-date", "domain expiration date", "expiry", "expiration", "valid until", "renewal date", "free-date", "expire", "exp date", "domain expires", "fecha de vencimiento"}
 
 // parseRecord interprets a WHOIS reply to a query for d. Registry specific
 // formats and policies apply only to names below that registry.
@@ -272,7 +346,7 @@ func parseRecord(s, d string) Result {
 	// invalidate a complete record.
 	rec := record43{s, f, r.Registrar}
 	if rec.describes(d) {
-		if confirm := withheld[tld(d)]; confirm != nil && confirm(rec) {
+		if confirm := withheld[policyTLD(d)]; confirm != nil && confirm(rec) {
 			return Result{Source: SourceUnpublished, Registrar: r.Registrar}
 		}
 		if sponsored(rec) {

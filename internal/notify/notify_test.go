@@ -160,6 +160,45 @@ func TestManualExpiryDrivesReminders(t *testing.T) {
 	}
 }
 
+// A new time zone or another source moves the same expiry by a day.
+func TestShiftedDayDoesNotRepeatReminders(t *testing.T) {
+	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.User("u", "a@example.com", true, "")
+	s.Exec("UPDATE user_notification_settings SET email_enabled=1")
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC).Unix()
+	expiry := now + 5*86400
+	s.Exec("INSERT INTO domains(user_id,name,expires_at,created_at,next_check_at) VALUES('u','example.com',?,1,1)", expiry)
+	plan := func(at, expiry int64, want int) {
+		t.Helper()
+		if _, err := s.Exec("UPDATE domains SET expires_at=?", expiry); err != nil {
+			t.Fatal(err)
+		}
+		if err := Plan(s, at); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := s.QueryRow("SELECT count(*) FROM notifications WHERE status='pending'").Scan(&n); err != nil || n != want {
+			t.Fatal(n, want, err)
+		}
+	}
+	plan(now, expiry, 1)
+	// Not sent yet: the reminder moves along instead of getting lost.
+	plan(now, expiry-86400, 1)
+	plan(now, expiry, 1)
+	s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	plan(now, expiry-86400, 0)
+	plan(now, expiry+86400, 0)
+	plan(now, expiry+3*3600, 0)
+	// The next threshold is still due, and so is everything after a renewal.
+	plan(now+4*86400, expiry-3600, 1)
+	s.Exec("UPDATE notifications SET status='sent' WHERE status='pending'")
+	plan(now+365*86400, expiry+365*86400, 1)
+}
+
 func TestPrunedRemindersAreNotRepeated(t *testing.T) {
 	s, err := db.Open(filepath.Join(t.TempDir(), "x"))
 	if err != nil {

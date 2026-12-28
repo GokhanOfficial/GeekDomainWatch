@@ -50,21 +50,36 @@ func await[T any](ctx context.Context, group *singleflight.Group, key string, ti
 	}
 }
 
-// rdapBase returns the URL prefix for domain lookups below a TLD and whether it
-// belongs to the registry itself. An empty base means the TLD has no RDAP.
-func (c *Checker) rdapBase(ctx context.Context, tld string) (string, bool) {
-	if base := c.direct[tld]; base != "" {
+// rdapBase returns the URL prefix for looking up d and whether it belongs to
+// the registry that runs d itself, so that its 404 is conclusive. An empty base
+// means there is no RDAP service.
+func (c *Checker) rdapBase(ctx context.Context, d string) (string, bool) {
+	// A custom base replaces the public services unless both are set.
+	custom := c.base != redirectorBase && c.bootstrapURL == ianaBootstrap
+	_, zone, _ := strings.Cut(d, ".")
+	if base := c.zones[zone]; base != "" && !custom {
 		return base, true
 	}
-	// A custom base replaces the public services unless both are set.
-	if c.base != redirectorBase && c.bootstrapURL == ianaBootstrap {
+	name := tld(d)
+	if base := c.direct[name]; base != "" {
+		return base, true
+	}
+	if custom {
 		return c.base, false
 	}
+	// The parent registry does not know names in separately run zones.
+	authoritative := zoneWHOIS(d) == ""
 	bases := c.bootstrap(ctx)
+	if base := bases[name]; base != "" {
+		return base, authoritative
+	}
+	if base := c.extra[name]; base != "" {
+		return base, authoritative
+	}
 	if bases == nil {
 		return c.base, false
 	}
-	return bases[tld], true
+	return "", authoritative
 }
 
 // bootstrap returns the registry RDAP services by TLD, or nil if the file was

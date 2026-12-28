@@ -1,5 +1,5 @@
 import { LoaderCircle, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Badge, Dot } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ConfirmDialog, Sheet } from "@/components/ui/dialog";
@@ -8,6 +8,7 @@ import { SwitchRow } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "@/components/ui/toast";
 import { keys, useAction, useDomainDetail, useDomains, useNotificationSettings } from "@/hooks/use-api";
+import { hasNewerCheck } from "@/hooks/use-check";
 import { ME_KEY, useMe } from "@/hooks/use-session";
 import { useI18n } from "@/i18n";
 import { ApiError, api } from "@/lib/api";
@@ -175,11 +176,18 @@ function ExpiryBadge({ domain }: { domain: Domain }) {
 
 function SheetForDomain({ id, open, onClose }: { id: number; open: boolean; onClose: () => void }) {
   const { t } = useI18n();
-  const { data: list } = useDomains();
+  const { data: list, dataUpdatedAt: listUpdatedAt } = useDomains();
   const { data: detail, error, isPlaceholderData, refetch } = useDomainDetail(id, open);
   const missing = error instanceof ApiError && error.status === 404;
   // The list already knows the domain fields, so the sheet opens instantaneously.
-  const known = detail ?? list?.find((domain) => domain.id === id);
+  const listed = list?.find((domain) => domain.id === id);
+  const known = detail ?? listed;
+  // A check may end after its button stopped polling. Only the list refreshes
+  // by itself, so let it bring the open detail along.
+  const outdated = open && !isPlaceholderData && !!listed && !!detail && hasNewerCheck(listed, detail);
+  useEffect(() => {
+    if (outdated) void refetch();
+  }, [outdated, listUpdatedAt, refetch]);
   return (
     <Sheet
       open={open}

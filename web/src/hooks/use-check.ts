@@ -10,7 +10,7 @@ import { useCountdown } from "./use-now";
 
 const COOLDOWN_MS = 60_000;
 const POLL_MS = 2000;
-const POLL_LIMIT = 22;
+const POLL_LIMIT = 35;
 
 interface CheckState {
   running: boolean;
@@ -42,10 +42,19 @@ const stamps = (domain: Domain) =>
 /** Compares server timestamps only, so a wrong client clock does not matter. */
 export function isRefreshed(before: Domain, after: Domain): boolean {
   const old = stamps(before);
-  // While the registry limits us, the server checks the certificates alone.
+  const updated = ([key, checkedAt]: [string | number, number | null]) =>
+    checkedAt !== null && checkedAt !== (old.get(key) ?? null);
+  // While the registry limits us, the server checks the certificates alone, and
+  // only those that are past their own cooldown.
   const skipped = after.last_error === "rate_limited" && after.next_check_at === before.next_check_at;
-  if (skipped && after.ssl_targets.length > 0) old.set("domain", null);
-  return [...stamps(after)].every(([key, checkedAt]) => checkedAt !== null && checkedAt !== (old.get(key) ?? null));
+  if (skipped && after.ssl_targets.length > 0) return [...stamps(after)].some(updated);
+  return [...stamps(after)].every(updated);
+}
+
+/** Whether the list already shows a check that the loaded detail predates. */
+export function hasNewerCheck(listed: Domain, detail: Domain): boolean {
+  const known = stamps(detail);
+  return [...stamps(listed)].some(([key, checkedAt]) => known.has(key) && (checkedAt ?? 0) > (known.get(key) ?? 0));
 }
 
 async function waitForResult(client: QueryClient, before: Domain): Promise<DomainDetail | null> {

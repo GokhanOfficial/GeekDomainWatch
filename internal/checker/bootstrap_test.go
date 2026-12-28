@@ -47,6 +47,7 @@ func newRDAPNet(t *testing.T) (*rdapNet, *Checker, *[]string) {
 	}))
 	c, seen := stub(t, 500, "", nil)
 	c.client, c.bootstrapURL, c.base = n.Client(), n.URL+"/dns.json", n.URL+"/fallback"
+	c.zones, c.extra = nil, nil // these name real servers
 	return n, c, seen
 }
 
@@ -104,7 +105,7 @@ func TestBootstrapUnlistedTLDGoesStraightToWHOIS(t *testing.T) {
 	n, c, _ := newRDAPNet(t)
 	for whois, want := range map[string]Result{
 		"whois: whois.example.com": {Source: "whois", Expiry: day(2028, 9, 13)},
-		"domain: ORG":              {Source: "whois", Code: "parse"},
+		"domain: ORG":              {Source: "whois", Code: "no_expiry"},
 	} {
 		clear(c.servers)
 		c.query = func(_ context.Context, h, _ string) (string, error) {

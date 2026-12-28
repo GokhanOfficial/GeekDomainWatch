@@ -56,7 +56,12 @@ export function computeHealth(domains: Domain[], channels: ActiveChannels): Heal
   const base = {
     domainScore: partial(domainScores),
     sslScore: partial(sslScores),
-    domainsSafe: active.filter((domain) => domain.remaining_days !== null && domain.remaining_days > WARNING_DAYS).length,
+    domainsSafe: active.filter(
+      (domain) =>
+        domain.remaining_days !== null &&
+        domain.remaining_days > WARNING_DAYS &&
+        (!domain.last_error || domain.expiry_source === "manual"),
+    ).length,
     domainsTotal: active.filter((domain) => domain.expiry_source !== "psl" && domain.expiry_source !== "unpublished").length,
     sslClean: targets.filter((target) => target.remaining_days !== null && targetIssue(target) === null).length,
     sslTotal: targets.length,

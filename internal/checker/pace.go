@@ -30,7 +30,7 @@ type gate struct {
 
 var rateLimited = errors.New("rate_limited")
 
-// pausedError is a rateLimited error with a known, short end.
+// pausedError is a rateLimited error with a known end.
 type pausedError struct{ wait time.Duration }
 
 func (pausedError) Error() string { return rateLimited.Error() }
@@ -49,12 +49,8 @@ func retrySeconds(e error) int64 {
 
 func ceilSeconds(d time.Duration) int64 { return int64((d + time.Second - 1) / time.Second) }
 
-const (
-	// Longer pauses are reported to the caller instead of being waited out.
-	maxIntervalWait = 15 * time.Second
-	// Blocks up to this length come from an interval notice, never a quota.
-	maxIntervalBlock = 100 * time.Second
-)
+// Longer pauses are reported to the caller instead of being waited out.
+const maxIntervalWait = 15 * time.Second
 
 // whoisInterval lists registries that ask for more than the usual pause.
 var whoisInterval = map[string]time.Duration{
@@ -109,13 +105,13 @@ func (c *Checker) lookup(ctx context.Context, host, q string) (string, error) {
 		g.blocked = time.Unix(until, 0)
 		g.loaded = true
 	}
-	if wait := time.Until(g.blocked); wait > maxIntervalBlock {
-		return "", rateLimited
-	} else if wait > 0 {
+	// Without the remainder the worker would add a whole new quota pause.
+	if wait := time.Until(g.blocked); wait > 0 {
 		return "", pausedError{wait}
 	}
 	interval := max(2*time.Second, whoisInterval[host])
-	name, _, _ := strings.Cut(q, "/")
+	// Queries may carry flags before the name and a "/e" after it.
+	name, _, _ := strings.Cut(q[strings.LastIndexByte(q, ' ')+1:], "/")
 	for attempt := 0; ; attempt++ {
 		if wait := time.Until(g.next); wait > 0 {
 			select {

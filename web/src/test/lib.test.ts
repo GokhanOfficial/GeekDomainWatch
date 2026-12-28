@@ -65,6 +65,23 @@ describe("health score with current errors", () => {
     expect(computeHealth([makeDomain({ last_error: "timeout", remaining_days: 0 })], BOTH).domainScore).toBe(0);
   });
 
+  it("counts a domain as safe only while its date is current", () => {
+    expect(computeHealth([makeDomain({ last_error: "timeout" })], BOTH)).toMatchObject({ domainsSafe: 0, domainsTotal: 1 });
+    expect(computeHealth([makeDomain({ last_error: "timeout", expiry_source: "manual" })], BOTH).domainsSafe).toBe(1);
+    expect(computeHealth([makeDomain()], BOTH).domainsSafe).toBe(1);
+  });
+
+  it("accepts a partial certificate check while the registry limits us", () => {
+    const [first, second] = [makeTarget({ last_checked_at: 10 }), makeTarget({ last_checked_at: 15 })];
+    const before = makeDomain({ last_error: "rate_limited", next_check_at: 900, ssl_targets: [first, second] });
+    const after = { ...before, ssl_targets: [{ ...first, last_checked_at: 20 }, second] };
+    expect(isRefreshed(before, before)).toBe(false);
+    expect(isRefreshed(before, after)).toBe(true);
+    // An ordinary check covers everything.
+    const plain = makeDomain({ ...before, last_error: "" });
+    expect(isRefreshed(plain, { ...plain, last_checked_at: 30, ssl_targets: after.ssl_targets })).toBe(false);
+  });
+
   it("finishes a check of a rate limited registry with its certificates", () => {
     const target = makeTarget({ last_checked_at: 10 });
     const before = makeDomain({ last_error: "rate_limited", last_checked_at: 5, next_check_at: 900, ssl_targets: [target] });

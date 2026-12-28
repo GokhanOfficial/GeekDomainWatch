@@ -2,6 +2,7 @@ import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { browser } from "@/lib/auth-redirect";
+import { createQueryClient } from "@/lib/query-client";
 import { mockApi, renderApp } from "./helpers";
 
 const LOGIN = "https://auth.example.com/login?return_to=https%3A%2F%2Fwatch.example.com";
@@ -226,6 +227,27 @@ describe("dashboard", () => {
     Object.assign(item, { last_checked_at: 5, registrar: "Fresh Registrar" });
     await within(sheet).findByText("Fresh Registrar", {}, { timeout: 5000 });
   }, 10_000);
+
+  it("reloads an open detail once the list knows a newer check", async () => {
+    const { backend, calls } = mockApi();
+    const item = backend.domains()[0]!;
+    const client = createQueryClient();
+    window.history.replaceState(null, "", `/domains/${item.id}`);
+    renderApp(client);
+    const sheet = await screen.findByRole("dialog", { name: item.name });
+    const loads = () => calls.filter((call) => call.path === `/domains/${item.id}`).length;
+    await waitFor(() => expect(loads()).toBe(1));
+    // The detail is up to date, so a list refresh alone must not reload it.
+    await client.invalidateQueries({ queryKey: ["domains"] });
+    expect(loads()).toBe(1);
+    // A slow check ended after the button had stopped waiting for it.
+    const target = item.ssl_targets[0]!;
+    Object.assign(item, { registrar: "Late Registrar" });
+    target.last_checked_at = (target.last_checked_at ?? 0) + 1000;
+    await client.invalidateQueries({ queryKey: ["domains"] });
+    await within(sheet).findByText("Late Registrar");
+    expect(loads()).toBe(2);
+  });
 
   it("adds domains in bulk and shows a result per line", async () => {
     const { calls } = mockApi({ empty: true });

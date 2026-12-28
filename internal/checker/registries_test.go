@@ -299,7 +299,7 @@ func TestFallbackKeepsRDAPKnowledge(t *testing.T) {
 		{"whois contradicts", 200, noExpiry, map[string]string{iana: "whois: " + host, host: "No match"}, Result{Source: "rdap", Code: "no_expiry", Registrar: "Example Registrar"}},
 		{"whois down", 200, noExpiry, map[string]string{iana: "whois: " + host}, Result{Source: "whois", Code: "network", Registrar: "Example Registrar"}},
 		{"rdap error without whois", 500, "", map[string]string{iana: "domain: COM"}, Result{Source: "rdap", Code: "other"}},
-		{"unsupported rdap without whois", 404, "", map[string]string{iana: "domain: COM"}, Result{Source: "whois", Code: "parse"}},
+		{"unsupported rdap without whois", 404, "", map[string]string{iana: "domain: COM"}, Result{Source: "whois", Code: "no_expiry"}},
 		{"unsupported rdap with whois down", 404, "", map[string]string{iana: "whois: " + host}, Result{Source: "whois", Code: "network"}},
 		{"unsupported rdap", 404, "", map[string]string{iana: "whois: " + host, host: "Expires: 2028-09-13"}, Result{Expiry: day(2028, 9, 13), Source: "whois"}},
 	} {

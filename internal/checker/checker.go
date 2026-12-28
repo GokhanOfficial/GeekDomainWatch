@@ -47,7 +47,9 @@ type Checker struct {
 	clean     time.Time
 	discovery singleflight.Group
 	base      string
-	direct    map[string]string
+	direct    map[string]string // final RDAP services by TLD, without a WHOIS fallback
+	extra     map[string]string // further RDAP services by TLD
+	zones     map[string]string // RDAP services by second-level zone
 	client    *http.Client
 	dial      ssrf.DialFunc
 	roots     *x509.CertPool
@@ -65,7 +67,7 @@ type Checker struct {
 
 func New() *Checker {
 	c := &Checker{
-		base: redirectorBase, bootstrapURL: ianaBootstrap, direct: directRDAP(),
+		base: redirectorBase, bootstrapURL: ianaBootstrap, direct: directRDAP(), extra: extraRDAP(), zones: zoneRDAP(),
 		client: ssrf.Client(), dial: ssrf.DialContext, resolve: ssrf.Resolve,
 		servers: map[string]record{}, rdapUntil: map[string]time.Time{}, registrars: map[string]registrarEntry{},
 	}
@@ -82,8 +84,11 @@ func classify(e error, def string) string {
 		return "blocked"
 	case errors.As(e, &n) && n.Timeout():
 		return "timeout"
-	case errors.Is(e, errLimit), errors.Is(e, errNoWHOIS):
+	case errors.Is(e, errLimit):
 		return "parse"
+	case errors.Is(e, errNoWHOIS):
+		// Nobody publishes a date for this TLD, so retrying soon is no use.
+		return "no_expiry"
 	}
 	return def
 }
@@ -201,7 +206,7 @@ func (e rdapEntity) name() string {
 
 func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	r := Result{Source: "rdap", Code: "parse"}
-	base, authoritative := c.rdapBase(ctx, tld(d))
+	base, authoritative := c.rdapBase(ctx, d)
 	if base == "" {
 		r.Code = "not_found"
 		return r, rdapInconclusive
@@ -228,7 +233,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	case 404:
 		r.Code = "not_found"
 		// The parent registry does not know names in separately run zones.
-		if (authoritative || resp.Request.URL.Host != req.URL.Host) && zoneWHOIS(d) == "" {
+		if authoritative || resp.Request.URL.Host != req.URL.Host && zoneWHOIS(d) == "" {
 			return r, rdapAbsent
 		}
 		return r, rdapInconclusive
@@ -294,7 +299,7 @@ func (c *Checker) rdap(ctx context.Context, d string) (Result, rdapAnswer) {
 	if dated {
 		return r, rdapRegistered
 	}
-	hidden := withheld[tld(d)] != nil
+	hidden := withheld[policyTLD(d)] != nil
 	for _, v := range data.Redacted {
 		n := strings.ToLower(v.Name.Type + " " + v.Name.Description)
 		hidden = hidden || strings.Contains(n, "expiration date") || strings.Contains(n, "expiry date")

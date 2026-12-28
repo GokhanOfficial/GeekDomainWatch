@@ -13,6 +13,9 @@ const (
 	day = 86400
 	// Sent reminders are pruned this long after the expiry, see db.Prune.
 	retention = 90 * day
+	// Dates closer than this are the same expiry: a new time zone or another
+	// source moves it by up to a day, a renewal by far more.
+	sameExpiry = 2 * day
 )
 
 func Remaining(expiry, now int64) int { return int(max(0, (expiry-now+day-1)/day)) }
@@ -83,7 +86,7 @@ func Plan(s *db.Store, now int64) error {
 					continue
 				}
 				var previous int
-				if e = tx.QueryRow("SELECT coalesce(min(threshold_days),366) FROM notifications WHERE subject_key=? AND expiry_day=? AND channel=?", key, date, ch).Scan(&previous); e != nil {
+				if e = tx.QueryRow("SELECT coalesce(min(threshold_days),366) FROM notifications WHERE subject_key=? AND abs(expires_at-?)<? AND channel=?", key, expiry, sameExpiry, ch).Scan(&previous); e != nil {
 					return e
 				}
 				status := "pending"
